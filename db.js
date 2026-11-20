@@ -327,6 +327,24 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
     INDEX (po_number)
   )`);
 
+  // Cone Item Codes Registry Table (Dedicated table for thread cone item codes)
+  await pool.execute(`CREATE TABLE IF NOT EXISTS cone_item_codes (
+    id              INT AUTO_INCREMENT PRIMARY KEY,
+    cone_item_code  VARCHAR(100) UNIQUE NOT NULL,
+    item_name       VARCHAR(255) NOT NULL,
+    cone_no         VARCHAR(100) NOT NULL,
+    shade           VARCHAR(100) DEFAULT '',
+    unit            VARCHAR(50) DEFAULT 'CONE',
+    brand           VARCHAR(100) DEFAULT '',
+    rate            DOUBLE DEFAULT 0,
+    remarks         TEXT,
+    created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX (cone_item_code),
+    INDEX (cone_no),
+    INDEX (shade)
+  )`);
+
   try { await pool.execute(`ALTER TABLE materials ADD COLUMN itemCode VARCHAR(100) NULL`); } catch (_) { }
   try { await pool.execute(`ALTER TABLE weight_capture ADD COLUMN itemCode VARCHAR(100) NULL`); } catch (_) { }
   try { await pool.execute(`ALTER TABLE materials ADD COLUMN brand VARCHAR(100) NULL`); } catch (_) { }
@@ -6373,6 +6391,208 @@ export const getLotCostingData = async (lotNo) => {
       costPerGarmentPiece: costPerGarmentPiece
     }
   };
+};
+
+// ── Cone Item Codes Database Operations ───────────────────────────────────────
+
+/**
+ * Fetch all Cone Item Codes ordered by ID descending (latest first)
+ */
+export const getConeItemCodesSql = async () => {
+  const [rows] = await pool.execute('SELECT * FROM cone_item_codes ORDER BY id DESC');
+  return rows || [];
+};
+
+/**
+ * Add or upsert a Cone Item Code
+ * If cone_item_code is omitted, auto-generates sequential CN00001, CN00002...
+ */
+export const addConeItemCodeSql = async ({
+  cone_item_code,
+  item_name,
+  cone_no,
+  shade = '',
+  unit = 'CONE',
+  brand = '',
+  rate = 0,
+  remarks = ''
+}) => {
+  let finalCode = cone_item_code ? String(cone_item_code).trim().toUpperCase() : '';
+
+  // Auto-generate sequential CN00001 format if code not explicitly provided
+  if (!finalCode) {
+    try {
+      const [maxRows] = await pool.execute(`
+        SELECT cone_item_code FROM cone_item_codes 
+        WHERE cone_item_code REGEXP '^CN[0-9]+$' 
+        ORDER BY CAST(SUBSTRING(cone_item_code, 3) AS UNSIGNED) DESC LIMIT 1
+      `);
+      if (maxRows && maxRows.length > 0) {
+        const match = maxRows[0].cone_item_code.match(/^CN(\d+)$/i);
+        const nextNum = match ? parseInt(match[1], 10) + 1 : 1;
+        finalCode = `CN${String(nextNum).padStart(5, '0')}`;
+      } else {
+        const [countRows] = await pool.execute('SELECT COUNT(*) as cnt FROM cone_item_codes');
+        const count = countRows[0]?.cnt || 0;
+        finalCode = `CN${String(count + 1).padStart(5, '0')}`;
+      }
+    } catch (_) {
+      finalCode = `CN${String(Date.now()).slice(-5)}`;
+    }
+  }
+
+  const [res] = await pool.execute(
+    `INSERT INTO cone_item_codes (cone_item_code, item_name, cone_no, shade, unit, brand, rate, remarks)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE
+       item_name = VALUES(item_name),
+       cone_no = VALUES(cone_no),
+       shade = VALUES(shade),
+       unit = VALUES(unit),
+       brand = VALUES(brand),
+       rate = VALUES(rate),
+       remarks = VALUES(remarks)`,
+    [
+      finalCode,
+      String(item_name).trim(),
+      String(cone_no || '').trim(),
+      String(shade || '').trim(),
+      String(unit || 'CONE').trim().toUpperCase(),
+      String(brand || '').trim(),
+      parseFloat(rate) || 0,
+      String(remarks || '').trim()
+    ]
+  );
+
+  // Sync into cone_materials and material_detail_cone
+  try {
+    const matName = `${String(item_name).trim()}${cone_no ? ' — ' + String(cone_no).trim() : ''}${shade ? ' (Shade: ' + String(shade).trim() + ')' : ''}`;
+    await pool.execute(
+      `INSERT INTO cone_materials (cone_item_code, cone_material_name, unit, description)
+       VALUES (?, ?, 'CONE', ?)
+       ON DUPLICATE KEY UPDATE cone_material_name = VALUES(cone_material_name)`,
+      [finalCode, matName, String(remarks || brand || '').trim()]
+    );
+    await pool.execute(
+      `INSERT IGNORE INTO material_detail_cone (cone_item_code, total_purchased_pcs, total_issued_pcs, total_returned_pcs, available_cone_pcs)
+       VALUES (?, 0, 0, 0, 0)`,
+      [finalCode]
+    );
+  } catch (errSync) {
+    // Non-blocking sync
+  }
+
+  return {
+    id: res.insertId || res.id,
+    cone_item_code: finalCode,
+    item_name: String(item_name).trim(),
+    cone_no: String(cone_no || '').trim(),
+    shade: String(shade || '').trim(),
+    unit: String(unit || 'CONE').trim().toUpperCase(),
+    brand: String(brand || '').trim(),
+    rate: parseFloat(rate) || 0,
+    remarks: String(remarks || '').trim()
+  };
+};
+
+/**
+ * Update an existing Cone Item Code by ID
+ */
+export const updateConeItemCodeSql = async (id, {
+  cone_item_code,
+  item_name,
+  cone_no,
+  shade,
+  unit = 'CONE',
+  brand,
+  rate,
+  remarks
+}) => {
+  const [existing] = await pool.execute('SELECT * FROM cone_item_codes WHERE id = ? LIMIT 1', [String(id)]);
+  if (!existing || existing.length === 0) {
+    throw new Error(`Cone item code with ID ${id} not found`);
+  }
+  const current = existing[0];
+  const newCode = cone_item_code ? String(cone_item_code).trim().toUpperCase() : current.cone_item_code;
+  const newName = item_name !== undefined ? String(item_name).trim() : current.item_name;
+  const newConeNo = cone_no !== undefined ? String(cone_no).trim() : current.cone_no;
+  const newShade = shade !== undefined ? String(shade).trim() : current.shade;
+  const newUnit = unit !== undefined ? String(unit).trim().toUpperCase() : current.unit;
+  const newBrand = brand !== undefined ? String(brand).trim() : (current.brand || '');
+  const newRate = rate !== undefined ? (parseFloat(rate) || 0) : current.rate;
+  const newRemarks = remarks !== undefined ? String(remarks).trim() : (current.remarks || '');
+
+  await pool.execute(
+    `UPDATE cone_item_codes 
+     SET cone_item_code = ?, item_name = ?, cone_no = ?, shade = ?, unit = ?, brand = ?, rate = ?, remarks = ?
+     WHERE id = ?`,
+    [newCode, newName, newConeNo, newShade, newUnit, newBrand, newRate, newRemarks, current.id]
+  );
+
+  try {
+    const matName = `${newName}${newConeNo ? ' — ' + newConeNo : ''}${newShade ? ' (Shade: ' + newShade + ')' : ''}`;
+    await pool.execute(
+      `INSERT INTO cone_materials (cone_item_code, cone_material_name, unit, description)
+       VALUES (?, ?, 'CONE', ?)
+       ON DUPLICATE KEY UPDATE cone_material_name = VALUES(cone_material_name)`,
+      [newCode, matName, newRemarks || newBrand || '']
+    );
+  } catch (_) { }
+
+  return {
+    id: current.id,
+    cone_item_code: newCode,
+    item_name: newName,
+    cone_no: newConeNo,
+    shade: newShade,
+    unit: newUnit,
+    brand: newBrand,
+    rate: newRate,
+    remarks: newRemarks
+  };
+};
+
+/**
+ * Delete a Cone Item Code by ID
+ */
+export const deleteConeItemCodeSql = async (id) => {
+  const [existing] = await pool.execute('SELECT * FROM cone_item_codes WHERE id = ? LIMIT 1', [String(id)]);
+  if (!existing || existing.length === 0) {
+    throw new Error(`Cone item code with ID ${id} not found`);
+  }
+  await pool.execute('DELETE FROM cone_item_codes WHERE id = ?', [String(id)]);
+  return { success: true, deletedCode: existing[0].cone_item_code };
+};
+
+/**
+ * Bulk add Cone Item Codes (e.g., CSV/Excel import)
+ */
+export const bulkAddConeItemCodesSql = async (items = []) => {
+  if (!Array.isArray(items) || items.length === 0) return { success: true, inserted: 0 };
+  let count = 0;
+  for (const it of items) {
+    if (it.item_name && String(it.item_name).trim()) {
+      await addConeItemCodeSql(it);
+      count++;
+    }
+  }
+  return { success: true, inserted: count };
+};
+
+/**
+ * Resequence Cone Item Codes into strict sequential CN00001, CN00002...
+ */
+export const resequenceConeItemCodesSql = async () => {
+  const [rows] = await pool.execute('SELECT * FROM cone_item_codes ORDER BY id ASC');
+  if (!rows || rows.length === 0) {
+    return { count: 0, updatedCount: 0, coneItemCodes: [] };
+  }
+  for (let i = 0; i < rows.length; i++) {
+    const newCode = `CN${String(i + 1).padStart(5, '0')}`;
+    await pool.execute('UPDATE cone_item_codes SET cone_item_code = ? WHERE id = ?', [newCode, rows[i].id]);
+  }
+  const [updated] = await pool.execute('SELECT * FROM cone_item_codes ORDER BY id DESC');
+  return { count: rows.length, coneItemCodes: updated };
 };
 
 // ── Export pool as default ────────────────────────────────────────────────────

@@ -114,7 +114,13 @@ import {
   revalueAllMaterialsToLatestSql,
   getMaterialsWithUpdatedPrices,
   logMaterialPriceChange,
-  withRetry
+  withRetry,
+  getConeItemCodesSql,
+  addConeItemCodeSql,
+  updateConeItemCodeSql,
+  deleteConeItemCodeSql,
+  bulkAddConeItemCodesSql,
+  resequenceConeItemCodesSql
 } from './db.js';
 import pool from './db.js';
 import cloudinary from './config/cloudinary.js';
@@ -129,6 +135,20 @@ import {
   getOldRgps,
   getOldRgpByNumber
 } from './sync_old_rgp.js';
+import {
+  initConeTables,
+  getConeMaterialsSql,
+  createConeMaterialSql,
+  addConeStockSql,
+  getConeAddHistorySql,
+  issueConeMaterialSql,
+  getConeIssuesSql,
+  returnConeMaterialSql,
+  getConeReturnsSql,
+  getConeStockSummarySql,
+  getConeMaterialDetailsSql,
+  getConeMaterialFullHistorySql
+} from './cone_db.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -363,7 +383,8 @@ setInterval(() => {
 // Initialize Database
 try {
   await initDb();
-  console.log('Database initialized successfully.');
+  await initConeTables();
+  console.log('Database and Cone Module initialized successfully.');
 } catch (err) {
   console.error('Database initialization failed:', err.message);
   process.exit(1);
@@ -4599,6 +4620,311 @@ app.post('/api/item-codes/generate-from-patch-tapes', async (req, res) => {
   } catch (err) {
     console.error('[API POST /api/item-codes/generate-from-patch-tapes error]:', err.message);
     res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ── Cone Item Codes Dedicated API Endpoints ──────────────────────────────
+app.get('/api/cone-item-codes', async (req, res) => {
+  try {
+    const items = await getConeItemCodesSql();
+    res.json({ success: true, data: items || [], coneItemCodes: items || [] });
+  } catch (err) {
+    console.error('[API GET /api/cone-item-codes error]:', err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/cone-item-codes', async (req, res) => {
+  try {
+    const { cone_item_code, item_name, cone_no, shade, unit = 'CONE', brand, rate, remarks } = req.body;
+    if (!item_name || !String(item_name).trim()) {
+      return res.status(400).json({ success: false, error: 'item_name is required' });
+    }
+    const result = await addConeItemCodeSql({
+      cone_item_code,
+      item_name,
+      cone_no,
+      shade,
+      unit,
+      brand,
+      rate,
+      remarks
+    });
+    res.json({ success: true, coneItemCode: result, message: 'Cone Item Code created successfully' });
+  } catch (err) {
+    console.error('[API POST /api/cone-item-codes error]:', err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.put('/api/cone-item-codes/:id', async (req, res) => {
+  try {
+    const { cone_item_code, item_name, cone_no, shade, unit, brand, rate, remarks } = req.body;
+    const updated = await updateConeItemCodeSql(req.params.id, {
+      cone_item_code,
+      item_name,
+      cone_no,
+      shade,
+      unit,
+      brand,
+      rate,
+      remarks
+    });
+    res.json({ success: true, coneItemCode: updated, message: 'Cone Item Code updated successfully' });
+  } catch (err) {
+    console.error('[API PUT /api/cone-item-codes/:id error]:', err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.delete('/api/cone-item-codes/:id', async (req, res) => {
+  try {
+    const result = await deleteConeItemCodeSql(req.params.id);
+    res.json({ success: true, message: 'Cone Item Code deleted successfully', ...result });
+  } catch (err) {
+    console.error('[API DELETE /api/cone-item-codes/:id error]:', err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/cone-item-codes/bulk', async (req, res) => {
+  try {
+    const { items } = req.body;
+    const result = await bulkAddConeItemCodesSql(items || []);
+    res.json({ success: true, ...result });
+  } catch (err) {
+    console.error('[API POST /api/cone-item-codes/bulk error]:', err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/cone-item-codes/resequence', async (req, res) => {
+  try {
+    const result = await resequenceConeItemCodesSql();
+    res.json({
+      success: true,
+      message: `Successfully re-sequenced ${result.count} cone item codes.`,
+      count: result.count,
+      coneItemCodes: result.coneItemCodes
+    });
+  } catch (err) {
+    console.error('[API POST /api/cone-item-codes/resequence error]:', err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── CONE MATERIAL MANAGEMENT SYSTEM (SEPARATE & INDEPENDENT APIs) ────────────
+// ══════════════════════════════════════════════════════════════════════════════
+
+// 1. Cone Materials API
+app.get('/api/cone/materials', async (req, res) => {
+  try {
+    const items = await getConeMaterialsSql();
+    res.json({ success: true, materials: items || [] });
+  } catch (err) {
+    console.error('[API GET /api/cone/materials error]:', err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/cone/materials', async (req, res) => {
+  try {
+    const { cone_material_name, description } = req.body;
+    if (!cone_material_name || !String(cone_material_name).trim()) {
+      return res.status(400).json({ success: false, error: 'cone_material_name is required' });
+    }
+    const material = await createConeMaterialSql({ cone_material_name, description });
+    res.json({ success: true, material, message: `Cone material created with Code ${material.cone_item_code}` });
+  } catch (err) {
+    console.error('[API POST /api/cone/materials error]:', err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 2. Cone Stock Add (Purchases / Stock Inward)
+app.post('/api/cone/add', async (req, res) => {
+  try {
+    const {
+      is_new_material,
+      cone_material_name,
+      description,
+      cone_item_code,
+      supplier_name,
+      bill_no,
+      location,
+      purchase_date,
+      price,
+      cone_pcs,
+      total_amount,
+      remarks,
+      created_by
+    } = req.body;
+
+    const result = await addConeStockSql({
+      is_new_material,
+      cone_material_name,
+      description,
+      cone_item_code,
+      supplier_name,
+      bill_no,
+      location,
+      purchase_date,
+      price,
+      cone_pcs,
+      total_amount,
+      remarks,
+      created_by: created_by || req.user?.name || 'System'
+    });
+
+    res.json({ success: true, stockEntry: result, message: 'Stock entry recorded successfully' });
+  } catch (err) {
+    console.error('[API POST /api/cone/add error]:', err.message);
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+app.get('/api/cone/add', async (req, res) => {
+  try {
+    const { search, supplier, location } = req.query;
+    const history = await getConeAddHistorySql({ search, supplier, location });
+    res.json({ success: true, history: history || [] });
+  } catch (err) {
+    console.error('[API GET /api/cone/add error]:', err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 3. Issue Cone API
+app.post('/api/cone/issue', async (req, res) => {
+  try {
+    const {
+      cone_item_code,
+      issue_cone_pcs,
+      receiver_name,
+      issue_name,
+      department_location,
+      supervisor_name,
+      material_cone_detail,
+      remarks,
+      created_by
+    } = req.body;
+
+    const result = await issueConeMaterialSql({
+      cone_item_code,
+      issue_cone_pcs,
+      receiver_name,
+      issue_name,
+      department_location,
+      supervisor_name: supervisor_name || material_cone_detail,
+      material_cone_detail: supervisor_name || material_cone_detail,
+      remarks,
+      created_by: created_by || req.user?.name || 'System'
+    });
+
+    res.json({ success: true, issue: result, message: `Cone issued successfully with Issue No: ${result.issue_no}` });
+  } catch (err) {
+    console.error('[API POST /api/cone/issue error]:', err.message);
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+app.get('/api/cone/issue', async (req, res) => {
+  try {
+    const { search, receiver, date } = req.query;
+    const issues = await getConeIssuesSql({ search, receiver, date });
+    res.json({ success: true, issues: issues || [] });
+  } catch (err) {
+    console.error('[API GET /api/cone/issue error]:', err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 4. Return Cone API
+app.post('/api/cone/return', async (req, res) => {
+  try {
+    const {
+      issue_no,
+      cone_item_code,
+      return_cone_pcs,
+      empty_cone_pcs,
+      partial_cone_pcs,
+      return_type,
+      returned_by,
+      return_by_name,
+      received_by,
+      return_date,
+      return_location,
+      material_condition,
+      remarks,
+      created_by
+    } = req.body;
+
+    const result = await returnConeMaterialSql({
+      issue_no,
+      cone_item_code,
+      return_cone_pcs,
+      empty_cone_pcs,
+      partial_cone_pcs,
+      return_type,
+      returned_by: returned_by || return_by_name || '',
+      return_by_name: return_by_name || returned_by || '',
+      received_by,
+      return_date,
+      return_location,
+      material_condition,
+      remarks,
+      created_by: created_by || req.user?.name || 'System'
+    });
+
+    res.json({ success: true, returnEntry: result, message: `Cone returned successfully with Return No: ${result.return_no}` });
+  } catch (err) {
+    console.error('[API POST /api/cone/return error]:', err.message);
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+app.get('/api/cone/return', async (req, res) => {
+  try {
+    const { search, returnLocation } = req.query;
+    const returns = await getConeReturnsSql({ search, returnLocation });
+    res.json({ success: true, returns: returns || [] });
+  } catch (err) {
+    console.error('[API GET /api/cone/return error]:', err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 5. Stock Summary Statistics
+app.get('/api/cone/stock', async (req, res) => {
+  try {
+    const summary = await getConeStockSummarySql();
+    res.json({ success: true, summary });
+  } catch (err) {
+    console.error('[API GET /api/cone/stock error]:', err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 6. Material Details Cone (Aggregated table & full lifecycle history)
+app.get('/api/cone/material-details', async (req, res) => {
+  try {
+    const { search, supplier, location } = req.query;
+    const details = await getConeMaterialDetailsSql({ search, supplier, location });
+    res.json({ success: true, details: details || [] });
+  } catch (err) {
+    console.error('[API GET /api/cone/material-details error]:', err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.get('/api/cone/material-details/:itemCode', async (req, res) => {
+  try {
+    const data = await getConeMaterialFullHistorySql(req.params.itemCode);
+    res.json({ success: true, ...data });
+  } catch (err) {
+    console.error('[API GET /api/cone/material-details/:itemCode error]:', err.message);
+    res.status(404).json({ success: false, error: err.message });
   }
 });
 
