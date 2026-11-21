@@ -3660,7 +3660,7 @@ app.get('/api/settings', async (req, res) => {
       materialPricingPolicy: materialPricingPolicy || 'fcfs',
       varianceExcludedMaterials: Array.isArray(varianceExcludedMaterials) && varianceExcludedMaterials.length > 0 
         ? varianceExcludedMaterials 
-        : ['oil', 'tape', 'magic pen', 'chalk', 'marker', 'cello tape', 'spray']
+        : ['lifter', 'oil', 'tape', 'magic pen', 'chalk', 'marker', 'cello tape', 'spray', 'scissor', 'cutter', 'blade', 'needle', 'stationery', 'folder', 'cleaning']
     };
     setCached(cacheKey, payload, 60000);
     res.setHeader('X-Cache', 'MISS');
