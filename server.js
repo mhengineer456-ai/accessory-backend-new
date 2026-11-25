@@ -147,7 +147,8 @@ import {
   getConeReturnsSql,
   getConeStockSummarySql,
   getConeMaterialDetailsSql,
-  getConeMaterialFullHistorySql
+  getConeMaterialFullHistorySql,
+  getConeStaffSuggestionsSql
 } from './cone_db.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -1023,14 +1024,17 @@ function parseCuttingMatrixBlocks(csvText) {
       let garmentType = '';
 
       if (idx < lines.length && lines[idx].includes('Lot Number:')) {
-        const parts = lines[idx].split(',');
-        style = parts[3] ? parts[3].trim() : '';
+        const curLine = lines[idx];
+        const styleMatch = curLine.match(/Style:\s*,?\s*"?([^",\r\n]+)"?/i);
+        if (styleMatch) style = styleMatch[1].trim();
         idx++;
       }
       if (idx < lines.length && lines[idx].includes('Fabric:')) {
-        const parts = lines[idx].split(',');
-        fabric = parts[1] ? parts[1].trim() : '';
-        garmentType = parts[3] ? parts[3].trim() : '';
+        const curLine = lines[idx];
+        const gTypeMatch = curLine.match(/Garment\s*Type:\s*,?\s*"?([^",\r\n]+)"?/i);
+        if (gTypeMatch) garmentType = gTypeMatch[1].trim();
+        const fabricMatch = curLine.match(/Fabric:\s*,?\s*"?([^"]+?)"?\s*,\s*Garment\s*Type:/i) || curLine.match(/Fabric:\s*,?\s*"?([^",\r\n]+)"?/i);
+        if (fabricMatch) fabric = fabricMatch[1].trim();
         idx++;
       }
 
@@ -1398,7 +1402,10 @@ export async function ensureCuttingTablesExist() {
 
     try {
       await pool.execute('ALTER TABLE cuttings_matrix ADD COLUMN size_payload TEXT');
-    } catch (_) {}
+    } catch (_) { }
+    try {
+      await pool.execute('ALTER TABLE cutting_header ADD COLUMN updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP');
+    } catch (_) { }
   } catch (err) {
     console.warn('[DB] Warning ensuring cutting tables:', err.message);
   }
@@ -1666,7 +1673,8 @@ export async function syncGoogleSheetsToDb(force = false) {
                 Supervisor = COALESCE(NULLIF(?, ''), Supervisor),
                 Cutting_Qty = COALESCE(NULLIF(?, 0), Cutting_Qty),
                 Priority = COALESCE(NULLIF(?, ''), Priority),
-                Image_Url = COALESCE(NULLIF(?, ''), Image_Url)
+                Image_Url = COALESCE(NULLIF(?, ''), Image_Url),
+                Saved_At = ?
                WHERE id = ?`,
               [
                 parseInt(r['StartRow'], 10) || 0,
@@ -1691,6 +1699,7 @@ export async function syncGoogleSheetsToDb(force = false) {
                 })(),
                 (r['Prioirty'] || r['Priority'] || 'Normal').substring(0, 50),
                 rowImg.substring(0, 1000),
+                (r['Saved At'] || r['Saved_At'] || new Date().toISOString()).substring(0, 255),
                 id
               ]
             ));
@@ -1901,7 +1910,7 @@ app.get('/api/lot/:lotNo', async (req, res) => {
             cuttingHeaderData = cutRows[0];
             cuttingQuantity = Number(cutRows[0].Cutting_Qty) || 0;
           }
-        } catch (_) {}
+        } catch (_) { }
       }
 
       if (!cuttingQuantity) {
@@ -1913,7 +1922,7 @@ app.get('/api/lot/:lotNo', async (req, res) => {
           if (matSum.length > 0 && Number(matSum[0].total) > 0) {
             cuttingQuantity = Number(matSum[0].total);
           }
-        } catch (_) {}
+        } catch (_) { }
       }
 
       if (!cuttingQuantity) {
@@ -1933,7 +1942,7 @@ app.get('/api/lot/:lotNo', async (req, res) => {
               }
             }
           }
-        } catch (_) {}
+        } catch (_) { }
       }
 
       const defaultSheetQty = parseInt(getCol(matchedRow, 'Challan Total Qty', 'Quantity', 'Cutting_Qty')) || 100;
@@ -1969,6 +1978,7 @@ app.get('/api/lot/:lotNo', async (req, res) => {
         size: getCol(matchedRow, 'Size', 'Sizes'),
         quantity: finalDesignQty,
         cuttingQuantity: cuttingQuantity || null,
+        cuttingUpdatedAt: cuttingHeaderData?.updated_at || cuttingHeaderData?.Saved_At || (fs.existsSync(CUTTING_MATRIX_CSV_CACHE_PATH) ? fs.statSync(CUTTING_MATRIX_CSV_CACHE_PATH).mtime.toISOString() : null),
         unit: getCol(matchedRow, 'Unit') || 'Pcs',
         partyName: getCol(matchedRow, 'Party Name', 'Party_Name'),
         emb: getCol(matchedRow, 'Emb'),
@@ -2016,6 +2026,8 @@ app.get('/api/lot/:lotNo', async (req, res) => {
         shade: cut.Shades || '',
         size: cut.Sizes || '',
         quantity: cut.Cutting_Qty || cut.Stitching_Issue_Qty || '',
+        cuttingQuantity: cut.Cutting_Qty || null,
+        cuttingUpdatedAt: cut.updated_at || cut.Saved_At || null,
         unit: 'Pcs',
         partyName: cut.Party_Name || '',
         emb: '',
@@ -2567,8 +2579,8 @@ app.get('/api/reports/lot-wise-summary', async (req, res) => {
         totalRgpPcs += qty1;
 
         // Check return scan
-        const isReturned = (r.status || '').toLowerCase() === 'returned' || lot.scans.some(s => 
-          (s.scan_type === 'rgp_return') && 
+        const isReturned = (r.status || '').toLowerCase() === 'returned' || lot.scans.some(s =>
+          (s.scan_type === 'rgp_return') &&
           (String(s.lot_number).toLowerCase() === String(r.rgpNo).toLowerCase() || String(s.lot_number).toLowerCase() === lot.lotNo.toLowerCase())
         );
 
@@ -2583,13 +2595,13 @@ app.get('/api/reports/lot-wise-summary', async (req, res) => {
       const totalZipPcs = lot.zipOrders.reduce((sum, z) => sum + (parseInt(z.Total_Pieces_CH || z.Total_Pieces) || 0), 0);
       const totalPoPcs = lot.pos.reduce((sum, p) => {
         let itms = [];
-        try { itms = typeof p.items === 'string' ? JSON.parse(p.items) : (p.items || []); } catch (_) {}
+        try { itms = typeof p.items === 'string' ? JSON.parse(p.items) : (p.items || []); } catch (_) { }
         return sum + itms.reduce((s, it) => s + (parseFloat(it.qty) || 0), 0);
       }, 0);
 
       const totalExtraPcs = lot.extraIssues.reduce((sum, ex) => {
         let itms = [];
-        try { itms = Array.isArray(ex.items) ? ex.items : (typeof ex.items === 'string' ? JSON.parse(ex.items) : []); } catch (_) {}
+        try { itms = Array.isArray(ex.items) ? ex.items : (typeof ex.items === 'string' ? JSON.parse(ex.items) : []); } catch (_) { }
         return sum + (itms.reduce((s, it) => s + (parseFloat(it.totalRequired || it.qty || it.extraQty) || 0), 0) || parseFloat(ex.pieces) || 0);
       }, 0);
 
@@ -2632,7 +2644,7 @@ app.get('/api/reports/lot-wise-summary', async (req, res) => {
 
       lot.pos.forEach(p => {
         let itms = [];
-        try { itms = typeof p.items === 'string' ? JSON.parse(p.items) : (p.items || []); } catch (_) {}
+        try { itms = typeof p.items === 'string' ? JSON.parse(p.items) : (p.items || []); } catch (_) { }
         itms.forEach(it => {
           addMatItem(it.name || it.description || 'Trims', it.color || '', it.qty, it.uom || 'PCS', `PO #${p.poNumber}`, p.vendorName);
         });
@@ -2640,7 +2652,7 @@ app.get('/api/reports/lot-wise-summary', async (req, res) => {
 
       lot.extraIssues.forEach(ex => {
         let itms = [];
-        try { itms = Array.isArray(ex.items) ? ex.items : (typeof ex.items === 'string' ? JSON.parse(ex.items) : []); } catch (_) {}
+        try { itms = Array.isArray(ex.items) ? ex.items : (typeof ex.items === 'string' ? JSON.parse(ex.items) : []); } catch (_) { }
         itms.forEach(it => {
           addMatItem(it.bomItemName || it.materialName || 'Extra Material', '', it.totalRequired || it.qty || it.extraQty, it.unit || 'PCS', `Extra #${ex.voucher_id || ex.voucherId || ex.id}`, ex.reason);
         });
@@ -2681,8 +2693,8 @@ app.get('/api/reports/lot-wise-summary', async (req, res) => {
 
       lot.rgps.forEach(r => {
         const entries = r.parsedEntries || [];
-        const isRet = (r.status || '').toLowerCase() === 'returned' || lot.scans.some(s => 
-          (s.scan_type === 'rgp_return') && 
+        const isRet = (r.status || '').toLowerCase() === 'returned' || lot.scans.some(s =>
+          (s.scan_type === 'rgp_return') &&
           (String(s.lot_number).toLowerCase() === String(r.rgpNo).toLowerCase() || String(s.lot_number).toLowerCase() === lot.lotNo.toLowerCase())
         );
         const rStatus = isRet ? 'Returned' : (r.status || 'Dispatched');
@@ -2954,12 +2966,12 @@ app.post('/api/designs', async (req, res) => {
     delete design.isEdit;
 
 
-    // Check if BOM is already created and approved
-    if (design.id) {
+    // Check if BOM is already created and approved - only block if it's NOT an edit
+    if (design.id && !isEdit) {
       const existing = await getDesignById(design.id);
       if (existing && String(existing.status).trim().toLowerCase() === 'approved') {
         return res.status(400).json({
-          error: `BOM is already created and approved for Lot #${design.id}. It cannot be created again.`,
+          error: `BOM is already created and approved for Lot #${design.id}. Use Edit Design or Material Mapping to update.`,
           alreadyCreated: true,
           status: existing.status
         });
@@ -3014,7 +3026,7 @@ app.put('/api/designs/:id/status', async (req, res) => {
   }
 });
 
-// PUT update full design (edit existing BOM)
+// PUT update full design (edit existing BOM and allow mapping updates)
 app.put('/api/designs/:id', async (req, res) => {
   try {
     const { id } = req.params;
@@ -3023,19 +3035,16 @@ app.put('/api/designs/:id', async (req, res) => {
     delete design.actorName;
     delete design.isEdit;
 
-    // Prevent overwriting an already-approved BOM's status back to pending/draft unless explicitly allowed
     const existing = await getDesignById(id);
-    if (existing && String(existing.status).trim().toLowerCase() === 'approved') {
-      return res.status(400).json({
-        error: `BOM is already approved for Lot #${id}. It cannot be modified.`,
-        alreadyCreated: true,
-        status: existing.status
-      });
-    }
+    // Keep Approved status if already approved, unless explicitly changed
+    const statusToKeep = (existing && String(existing.status).trim().toLowerCase() === 'approved')
+      ? (design.status || 'Approved')
+      : (design.status || 'In Verification');
 
     const serialized = {
       ...design,
       id,
+      status: statusToKeep,
       bom: typeof design.bom === 'object' ? JSON.stringify(design.bom) : (design.bom || '[]')
     };
     await createDesign(serialized);
@@ -3045,6 +3054,30 @@ app.put('/api/designs/:id', async (req, res) => {
   } catch (err) {
     console.error('API PUT /api/designs/:id error:', err.message);
     res.status(500).json({ error: 'Failed to update design.' });
+  }
+});
+
+// PUT update BOM material mapping specifically for a design (especially after approval)
+app.put('/api/designs/:id/mapping', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { bom, actorName } = req.body;
+    const existing = await getDesignById(id);
+    if (!existing) {
+      return res.status(404).json({ error: `Design for Lot #${id} not found.` });
+    }
+    const parsedExistingBom = typeof existing.bom === 'string' ? JSON.parse(existing.bom) : (existing.bom || []);
+    const updatedBom = Array.isArray(bom) ? bom : parsedExistingBom;
+    const updated = {
+      ...existing,
+      bom: JSON.stringify(updatedBom)
+    };
+    await createDesign(updated);
+    await createHistoryEntry(id, 'mapping_updated', actorName || 'Designer', `BOM material mapping updated for Lot #${id}`);
+    res.status(200).json({ success: true, message: 'BOM material mapping updated successfully.', design: { ...updated, bom: updatedBom } });
+  } catch (err) {
+    console.error('API PUT /api/designs/:id/mapping error:', err.message);
+    res.status(500).json({ error: 'Failed to update BOM material mapping.' });
   }
 });
 
@@ -3524,13 +3557,13 @@ app.get('/api/supervisors', async (req, res) => {
       cutRows.forEach(r => {
         if (r.Supervisor && r.Supervisor.trim()) supervisorSet.add(r.Supervisor.trim());
       });
-    } catch (_) {}
+    } catch (_) { }
     try {
       const [poRows] = await pool.execute('SELECT DISTINCT supervisorName FROM purchase_orders WHERE supervisorName IS NOT NULL AND TRIM(supervisorName) != "" LIMIT 100');
       poRows.forEach(r => {
         if (r.supervisorName && r.supervisorName.trim()) supervisorSet.add(r.supervisorName.trim());
       });
-    } catch (_) {}
+    } catch (_) { }
     res.status(200).json({ success: true, supervisors: Array.from(supervisorSet) });
   } catch (err) {
     res.status(200).json({ success: true, supervisors: ['ROHIT / MONU', 'MOHIT SIR', 'MANISH', 'FLOOR SUPERVISOR', 'STORE INCHARGE'] });
@@ -3551,7 +3584,7 @@ app.put('/api/cutting-headers/:lotNo/payload', async (req, res) => {
         payloadToSave = JSON.stringify(parsed);
       } catch (_) { }
     }
-    await updateCuttingHeaderPayload(lotNo, payloadToSave);
+    await updateCuttingHeaderPayload(lotNo, payloadToSave, req.body);
     res.status(200).json({ message: 'Zip PO payload updated.' });
   } catch (err) {
     console.error('API PUT /api/cutting-headers/:lotNo/payload error:', err.message);
@@ -3658,8 +3691,8 @@ app.get('/api/settings', async (req, res) => {
       allowMaterialPhotoEdit: (allowMaterialPhotoEdit !== null && allowMaterialPhotoEdit !== undefined) ? Boolean(allowMaterialPhotoEdit) : true,
       allowWarehouseAddRack: (allowWarehouseAddRack !== null && allowWarehouseAddRack !== undefined) ? Boolean(allowWarehouseAddRack) : false,
       materialPricingPolicy: materialPricingPolicy || 'fcfs',
-      varianceExcludedMaterials: Array.isArray(varianceExcludedMaterials) && varianceExcludedMaterials.length > 0 
-        ? varianceExcludedMaterials 
+      varianceExcludedMaterials: Array.isArray(varianceExcludedMaterials) && varianceExcludedMaterials.length > 0
+        ? varianceExcludedMaterials
         : ['lifter', 'oil', 'tape', 'magic pen', 'chalk', 'marker', 'cello tape', 'spray', 'scissor', 'cutter', 'blade', 'needle', 'stationery', 'folder', 'cleaning']
     };
     setCached(cacheKey, payload, 60000);
@@ -4055,6 +4088,7 @@ app.delete('/api/elastic-issues/:id', async (req, res) => {
 app.get('/api/cutting/:lotNo', async (req, res) => {
   try {
     const lotNo = req.params.lotNo.trim();
+    const forceFresh = req.query.refresh === 'true' || req.query.fresh === 'true';
     let result = await getCuttingMatrixByLot(lotNo);
 
     // If not found, and lotNo is versioned (e.g. 11028-V2), check if we can duplicate from base lot
@@ -4069,12 +4103,13 @@ app.get('/api/cutting/:lotNo', async (req, res) => {
 
     // Authoritative check against detailed matrix sheet (gid=0)
     try {
-      const matrixCsv = await getCuttingMatrixBlocksCSV(false);
+      const matrixCsv = await getCuttingMatrixBlocksCSV(forceFresh);
       if (matrixCsv) {
         const lotMatrixMap = parseCuttingMatrixBlocks(matrixCsv);
         const block = lotMatrixMap.get(lotNo.toLowerCase());
         if (block && block.matrix && block.matrix.length > 0) {
           const matrixTotal = block.matrix.reduce((sum, r) => sum + (Number(r.totalPcs) || 0), 0);
+          const matrixMtime = fs.existsSync(CUTTING_MATRIX_CSV_CACHE_PATH) ? fs.statSync(CUTTING_MATRIX_CSV_CACHE_PATH).mtime.toISOString() : new Date().toISOString();
           result = {
             header: {
               ...(result?.header || {}),
@@ -4082,15 +4117,84 @@ app.get('/api/cutting/:lotNo', async (req, res) => {
               Style: block.style || result?.header?.Style,
               Fabric: block.fabric || result?.header?.Fabric,
               Garment_Type: block.garmentType || result?.header?.Garment_Type,
-              Cutting_Qty: matrixTotal > 0 ? matrixTotal : result?.header?.Cutting_Qty
+              Cutting_Qty: matrixTotal > 0 ? matrixTotal : result?.header?.Cutting_Qty,
+              Saved_At: result?.header?.Saved_At || matrixMtime,
+              updated_at: result?.header?.updated_at || result?.header?.Saved_At || matrixMtime
             },
             rows: block.matrix,
-            cuttingQty: matrixTotal > 0 ? matrixTotal : result?.header?.Cutting_Qty
+            cuttingQty: matrixTotal > 0 ? matrixTotal : (result?.header?.Cutting_Qty || 0),
+            updatedAt: result?.header?.updated_at || result?.header?.Saved_At || matrixMtime,
+            source: 'Cutting Matrix Sheet'
           };
         }
       }
     } catch (e) {
       console.warn('[API Cutting Matrix] Cache resolve warning:', e.message);
+    }
+
+    // Enrich missing fields from cutting sheet cache, main sheet, or designs table
+    if (result) {
+      result.header = result.header || {};
+      result.header.Lot_Number = result.header.Lot_Number || lotNo;
+
+      if (!result.header.Style || !result.header.Fabric || !result.header.Garment_Type || !result.header.Brand) {
+        try {
+          const cuttingCsv = await getCuttingLotsCSV(forceFresh).catch(() => '');
+          if (cuttingCsv) {
+            const cRows = parseCSV(cuttingCsv);
+            const cMatch = cRows.find(r => {
+              const rLot = (r['Lot Number'] || r['Lot No'] || r['lot'] || '').trim().toLowerCase();
+              return rLot === lotNo.toLowerCase();
+            });
+            if (cMatch) {
+              if (!result.header.Style && cMatch['Style']) result.header.Style = String(cMatch['Style']).trim();
+              if (!result.header.Fabric && cMatch['Fabric']) result.header.Fabric = String(cMatch['Fabric']).trim();
+              if (!result.header.Garment_Type && (cMatch['Garment Type'] || cMatch['Garment_Type'])) {
+                result.header.Garment_Type = String(cMatch['Garment Type'] || cMatch['Garment_Type']).trim();
+              }
+              if (!result.header.Brand && (cMatch['BRAND'] || cMatch['Brand'])) {
+                result.header.Brand = String(cMatch['BRAND'] || cMatch['Brand']).trim();
+              }
+              if (!result.header.Party_Name && (cMatch['PARTY NAME'] || cMatch['Party Name'])) {
+                result.header.Party_Name = String(cMatch['PARTY NAME'] || cMatch['Party Name']).trim();
+              }
+            }
+          }
+        } catch (cEnrichErr) {
+          console.warn('[API Cutting Matrix] Cutting sheet enrichment warning:', cEnrichErr.message);
+        }
+
+        // Try designs table in MySQL if still missing
+        if (!result.header.Style || !result.header.Fabric || !result.header.Garment_Type || !result.header.Brand) {
+          try {
+            const [desRows] = await pool.execute(
+              'SELECT * FROM designs WHERE LOWER(id) = LOWER(?) OR LOWER(lotNo2) = LOWER(?) LIMIT 1',
+              [lotNo, lotNo]
+            );
+            if (desRows.length > 0) {
+              const des = desRows[0];
+              if (!result.header.Style && des.style) result.header.Style = des.style;
+              if (!result.header.Fabric && des.fabricType) result.header.Fabric = des.fabricType;
+              if (!result.header.Garment_Type && des.category) result.header.Garment_Type = des.category;
+              if (!result.header.Brand && des.brand) result.header.Brand = des.brand;
+              if (!result.header.Party_Name && des.brand) result.header.Party_Name = des.brand;
+            }
+          } catch (desErr) {
+            console.warn('[API Cutting Matrix] Design table enrichment warning:', desErr.message);
+          }
+        }
+      }
+
+      // Provide top-level convenience properties so frontend can read data.style or data.header.Style
+      result.lotNumber = result.header.Lot_Number || lotNo;
+      result.style = result.header.Style || '';
+      result.fabric = result.header.Fabric || '';
+      result.garmentType = result.header.Garment_Type || '';
+      result.brand = result.header.Brand || '';
+      result.partyName = result.header.Party_Name || '';
+      result.cuttingQty = result.cuttingQty || result.header.Cutting_Qty || 0;
+      result.updatedAt = result.updatedAt || result.header.updated_at || result.header.Saved_At || (fs.existsSync(CUTTING_MATRIX_CSV_CACHE_PATH) ? fs.statSync(CUTTING_MATRIX_CSV_CACHE_PATH).mtime.toISOString() : new Date().toISOString());
+      result.source = result.source || (result.rows && result.rows.length > 0 ? 'Cutting Matrix Sheet' : 'Cutting DB');
     }
 
     if (result && Array.isArray(result.rows) && result.rows.length > 0) {
@@ -4101,8 +4205,38 @@ app.get('/api/cutting/:lotNo', async (req, res) => {
       }
     }
 
+    // Secondary fallback: check cutting lots CSV directly if not found
     if (!result) {
-      return res.status(200).json({ header: null, rows: [] });
+      try {
+        const cuttingCsv = await getCuttingLotsCSV(forceFresh).catch(() => '');
+        if (cuttingCsv) {
+          const cRows = parseCSV(cuttingCsv);
+          const cMatch = cRows.find(r => {
+            const rLot = (r['Lot Number'] || r['Lot No'] || r['lot'] || '').trim().toLowerCase();
+            return rLot === lotNo.toLowerCase();
+          });
+          if (cMatch) {
+            const qty = parseInt(cMatch['Cutting Qty'] || cMatch['Cutting_Qty'] || cMatch['Quantity'] || 0, 10);
+            const mTime = fs.existsSync(CUTTING_CSV_CACHE_PATH) ? fs.statSync(CUTTING_CSV_CACHE_PATH).mtime.toISOString() : new Date().toISOString();
+            result = {
+              lotNumber: lotNo,
+              style: String(cMatch['Style'] || '').trim(),
+              fabric: String(cMatch['Fabric'] || '').trim(),
+              garmentType: String(cMatch['Garment Type'] || cMatch['Garment_Type'] || '').trim(),
+              brand: String(cMatch['BRAND'] || cMatch['Brand'] || '').trim(),
+              partyName: String(cMatch['PARTY NAME'] || cMatch['Party Name'] || '').trim(),
+              cuttingQty: qty,
+              updatedAt: cMatch['Saved At'] || cMatch['Saved_At'] || cMatch['Date of Issue'] || cMatch['Date'] || mTime,
+              rows: [],
+              source: 'Cutting Sheet CSV'
+            };
+          }
+        }
+      } catch (_) { }
+    }
+
+    if (!result) {
+      return res.status(200).json({ header: null, rows: [], cuttingQty: 0, updatedAt: null });
     }
     res.status(200).json(result);
   } catch (err) {
@@ -4199,6 +4333,94 @@ app.get('/api/public/lot/:lotNo', async (req, res) => {
       return res.status(400).json({ error: 'Lot/PO number is required.' });
     }
 
+    const requestedPoType = String(req.query.poType || '').toLowerCase().trim();
+
+    // Helper functions to build Zip and Dori responses
+    const resolveZipResponse = async () => {
+      const zip = await getZipByLotOrPo(lotNo);
+      if (!zip) return null;
+      let zipMaterials = [];
+      try {
+        if (zip.Zip_Selections) {
+          const parsed = typeof zip.Zip_Selections === 'string' ? JSON.parse(zip.Zip_Selections) : zip.Zip_Selections;
+          if (Array.isArray(parsed)) {
+            zipMaterials = parsed.map(z => ({
+              name: `Zip: ${z.color || z.shade || z.type || 'Standard'} (${z.size || z.inch || ''}")`,
+              description: `Zip ${z.color || ''}`,
+              status: 'Yes',
+              detail: String(z.qty || z.quantity || zip.Total_Pieces || zip.Cutting_Qty || 0)
+            }));
+          }
+        }
+      } catch (_) { }
+      if (zipMaterials.length === 0) {
+        zipMaterials = [{
+          name: `Zip (${zip.Garment_Type || 'Garment'} - ${zip.Style || ''})`,
+          description: `Zip Material`,
+          status: 'Yes',
+          detail: String(zip.Total_Pieces || zip.Cutting_Qty || 0)
+        }];
+      }
+      return {
+        id: zip.po_number || zip.Lot_Number,
+        name: `Zip PO - ${zip.Style || zip.Garment_Type || 'Zip'}`,
+        bom: zipMaterials,
+        brand: zip.Supplier_Name || zip.Brand || 'Zip Supplier',
+        category: 'Zip / Fasteners',
+        style: zip.Style || '',
+        quantity: zip.Total_Pieces || zip.Cutting_Qty || 0,
+        date: zip.Issue_Date || zip.JobOrder_Date || zip.Saved_At,
+        type: 'zip'
+      };
+    };
+
+    const resolveDoriResponse = async () => {
+      const dori = await getDooriByLotOrPo(lotNo);
+      if (!dori) return null;
+      let doriMaterials = [];
+      try {
+        if (dori.Dori_Selections) {
+          const parsed = typeof dori.Dori_Selections === 'string' ? JSON.parse(dori.Dori_Selections) : dori.Dori_Selections;
+          if (Array.isArray(parsed)) {
+            doriMaterials = parsed.map(d => ({
+              name: `Dori: ${d.shade || d.color || d.type || 'Custom'} (${d.size || ''})`,
+              description: `Dori ${d.shade || d.color || ''}`,
+              status: 'Yes',
+              detail: String(d.qty || d.quantity || dori.Total_Pieces || 0)
+            }));
+          }
+        }
+      } catch (_) { }
+      if (doriMaterials.length === 0) {
+        doriMaterials = [{
+          name: `Dori (${dori.Garment_Type || 'Garment'} - ${dori.Style || ''})`,
+          description: `Dori Material`,
+          status: 'Yes',
+          detail: String(dori.Total_Pieces || 0)
+        }];
+      }
+      return {
+        id: dori.po_number || dori.Lot_Number,
+        name: `Dori PO - ${dori.Style || dori.Garment_Type || 'Dori'}`,
+        bom: doriMaterials,
+        brand: dori.Supplier_Name || 'Dori Supplier',
+        category: 'Dori / Drawstring',
+        style: dori.Style || '',
+        quantity: dori.Total_Pieces || 0,
+        date: dori.Issue_Date || dori.Timestamp,
+        type: 'dori'
+      };
+    };
+
+    // If request explicitly specifies zip or dori, check that first!
+    if (requestedPoType === 'zip') {
+      const zipRes = await resolveZipResponse();
+      if (zipRes) return res.status(200).json(zipRes);
+    } else if (requestedPoType === 'dori') {
+      const doriRes = await resolveDoriResponse();
+      if (doriRes) return res.status(200).json(doriRes);
+    }
+
     // 1. Check Standard Design by Lot ID
     const design = await getDesignById(lotNo);
     if (design) {
@@ -4282,7 +4504,7 @@ app.get('/api/public/lot/:lotNo', async (req, res) => {
             }));
           }
         }
-      } catch (_) {}
+      } catch (_) { }
       if (doriMaterials.length === 0) {
         doriMaterials = [{
           name: `Dori (${dori.Garment_Type || 'Garment'} - ${dori.Style || ''})`,
@@ -4320,7 +4542,7 @@ app.get('/api/public/lot/:lotNo', async (req, res) => {
             }));
           }
         }
-      } catch (_) {}
+      } catch (_) { }
       if (zipMaterials.length === 0) {
         zipMaterials = [{
           name: `Zip (${zip.Garment_Type || 'Garment'} - ${zip.Style || ''})`,
@@ -4405,6 +4627,60 @@ app.get('/api/zip-orders', async (req, res) => {
   }
 });
 
+// GET previous zip orders for a specific lot
+app.get('/api/zip-orders/lot/:lotNo', async (req, res) => {
+  try {
+    const lotNo = String(req.params.lotNo || '').trim();
+    const [rows] = await pool.execute(
+      'SELECT * FROM zip WHERE LOWER(TRIM(Lot_Number)) = LOWER(TRIM(?)) ORDER BY id DESC',
+      [lotNo]
+    );
+    // If no row in zip table, check cutting_header zip_payload
+    if (rows.length === 0) {
+      const [ch] = await pool.execute(
+        'SELECT Lot_Number, zip_payload, Date_of_Issue, Supervisor, Cutting_Qty FROM cutting_header WHERE LOWER(TRIM(Lot_Number)) = LOWER(TRIM(?))',
+        [lotNo]
+      );
+      if (ch.length > 0 && ch[0].zip_payload) {
+        try {
+          const payload = typeof ch[0].zip_payload === 'string' ? JSON.parse(ch[0].zip_payload) : ch[0].zip_payload;
+          if (payload && (payload.zipSelections || payload.poNumber)) {
+            return res.json([{
+              id: 1,
+              Lot_Number: ch[0].Lot_Number,
+              po_number: payload.poNumber || '',
+              Issue_Date: payload.issueDate || ch[0].Date_of_Issue || '',
+              Supervisor: payload.supervisor || ch[0].Supervisor || '',
+              Total_Pieces: ch[0].Cutting_Qty || 0,
+              zip_payload: ch[0].zip_payload,
+              Zip_Selections: JSON.stringify(payload.zipSelections || {})
+            }]);
+          }
+        } catch (_) { }
+      }
+    }
+    res.json(rows);
+  } catch (err) {
+    console.error('API GET /api/zip-orders/lot/:lotNo error:', err.message);
+    res.status(500).json({ error: 'Failed to retrieve previous zip orders.' });
+  }
+});
+
+// GET previous doori orders for a specific lot
+app.get('/api/doori-orders/lot/:lotNo', async (req, res) => {
+  try {
+    const lotNo = String(req.params.lotNo || '').trim();
+    const [rows] = await pool.execute(
+      'SELECT * FROM doori WHERE LOWER(TRIM(Lot_Number)) = LOWER(TRIM(?)) ORDER BY id DESC',
+      [lotNo]
+    );
+    res.json(rows);
+  } catch (err) {
+    console.error('API GET /api/doori-orders/lot/:lotNo error:', err.message);
+    res.status(500).json({ error: 'Failed to retrieve previous doori orders.' });
+  }
+});
+
 
 // ── Weight Capture (Weighbridge) API ────────────────────────────────────────
 app.post('/api/weight-capture', async (req, res) => {
@@ -4469,7 +4745,17 @@ app.post('/api/inward/reject', async (req, res) => {
 app.get('/api/warehouse-locations', async (req, res) => {
   try {
     const rows = await getAllWarehouseLocations();
-    res.json({ success: true, data: rows });
+    const normalized = (rows || []).map(r => {
+      let wh = r.warehouse || 'Main Store';
+      if (/^yarn(\s*store)?$/i.test(wh)) wh = 'Yarn Store';
+      else if (/^main(\s*store)?$/i.test(wh)) wh = 'Main Store';
+      let code = r.code || '';
+      if (/^yarn\s*-\s*/i.test(code)) {
+        code = code.replace(/^yarn\s*-\s*/i, 'Yarn Store - ');
+      }
+      return { ...r, warehouse: wh, code };
+    });
+    res.json({ success: true, data: normalized });
   } catch (err) {
     console.error('[API] warehouse-locations GET error:', err.message);
     res.status(500).json({ success: false, error: err.message });
@@ -4757,6 +5043,7 @@ app.post('/api/cone/add', async (req, res) => {
       price,
       cone_pcs,
       total_amount,
+      meter,
       remarks,
       created_by
     } = req.body;
@@ -4773,6 +5060,7 @@ app.post('/api/cone/add', async (req, res) => {
       price,
       cone_pcs,
       total_amount,
+      meter: meter || '',
       remarks,
       created_by: created_by || req.user?.name || 'System'
     });
@@ -4806,6 +5094,7 @@ app.post('/api/cone/issue', async (req, res) => {
       department_location,
       supervisor_name,
       material_cone_detail,
+      meter,
       remarks,
       created_by
     } = req.body;
@@ -4818,6 +5107,7 @@ app.post('/api/cone/issue', async (req, res) => {
       department_location,
       supervisor_name: supervisor_name || material_cone_detail,
       material_cone_detail: supervisor_name || material_cone_detail,
+      meter,
       remarks,
       created_by: created_by || req.user?.name || 'System'
     });
@@ -4895,6 +5185,44 @@ app.get('/api/cone/return', async (req, res) => {
   }
 });
 
+// 4b. Relocate / Transfer Cone Material Rack Location
+app.post('/api/cone/transfer', async (req, res) => {
+  try {
+    const { cone_item_code, from_location, to_location, quantity, material_name, remarks, operator } = req.body;
+    if (!cone_item_code) {
+      return res.status(400).json({ success: false, error: 'cone_item_code is required' });
+    }
+    if (!to_location) {
+      return res.status(400).json({ success: false, error: 'to_location is required' });
+    }
+
+    const cleanToLoc = to_location.trim();
+    await pool.execute('UPDATE cone_materials SET location = ? WHERE cone_item_code = ?', [cleanToLoc, cone_item_code]);
+    await pool.execute('UPDATE cone_item_codes SET location = ? WHERE cone_item_code = ?', [cleanToLoc, cone_item_code]);
+    await pool.execute('UPDATE cone_add SET location = ? WHERE cone_item_code = ?', [cleanToLoc, cone_item_code]);
+
+    // Ensure warehouse location is registered
+    await ensureWarehouseLocation(cleanToLoc, 'Yarn Store', 54);
+
+    // Record transfer in ledger
+    await recordMaterialTransfer({
+      materialCode: cone_item_code,
+      materialName: material_name || cone_item_code,
+      fromLocation: from_location || '',
+      toLocation: cleanToLoc,
+      quantity: quantity || 1,
+      transferType: 'cone',
+      operator: operator || req.user?.name || 'Warehouse Store Team',
+      remarks: remarks || 'Relocated in Warehouse Matrix'
+    }).catch(err => console.warn('[Transfer Log Warn]:', err.message));
+
+    res.json({ success: true, message: `Yarn ${cone_item_code} successfully relocated to ${cleanToLoc}` });
+  } catch (err) {
+    console.error('[API POST /api/cone/transfer error]:', err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 // 5. Stock Summary Statistics
 app.get('/api/cone/stock', async (req, res) => {
   try {
@@ -4925,6 +5253,17 @@ app.get('/api/cone/material-details/:itemCode', async (req, res) => {
   } catch (err) {
     console.error('[API GET /api/cone/material-details/:itemCode error]:', err.message);
     res.status(404).json({ success: false, error: err.message });
+  }
+});
+
+// Yarn Staff Auto-Suggestions API (Receivers, Supervisors, Issuers)
+app.get('/api/cone/staff-suggestions', async (req, res) => {
+  try {
+    const data = await getConeStaffSuggestionsSql();
+    res.json({ success: true, ...data });
+  } catch (err) {
+    console.error('[API GET /api/cone/staff-suggestions error]:', err.message);
+    res.status(500).json({ success: false, error: err.message });
   }
 });
 
@@ -5258,7 +5597,7 @@ server.on('error', (err) => {
   if (err.code === 'EADDRINUSE') {
     console.error(`\n[Server Notice] Port ${PORT} is temporarily busy. Retrying in 1.5 seconds...`);
     setTimeout(() => {
-      try { server.close(); } catch (_) {}
+      try { server.close(); } catch (_) { }
       server.listen(PORT, HOST);
     }, 1500);
   } else {

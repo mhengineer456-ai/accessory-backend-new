@@ -28,7 +28,7 @@ export const initConeTables = async () => {
           const m = matRows[0].cone_item_code.match(/^CN(\d+)$/i);
           if (m) maxNum = parseInt(m[1], 10);
         }
-      } catch (_) {}
+      } catch (_) { }
       await pool.execute(
         "INSERT INTO cone_sequences (name, current_val) VALUES ('cone_item_code', ?) ON DUPLICATE KEY UPDATE current_val = current_val",
         [maxNum]
@@ -58,6 +58,38 @@ export const initConeTables = async () => {
       )
     `);
 
+    // Normalize legacy warehouse names so Yarn Store and Main Store never mix
+    try {
+      await pool.execute("UPDATE warehouse_locations SET warehouse = 'Yarn Store' WHERE UPPER(warehouse) IN ('YARN', 'YARN STORE')");
+      await pool.execute("UPDATE warehouse_locations SET code = CONCAT('Yarn Store - ', SUBSTRING(code, 8)) WHERE code LIKE 'YARN - %'");
+      await pool.execute("UPDATE cone_materials SET location = REPLACE(REPLACE(location, 'YARN - ', 'Yarn Store - '), 'Main Store - ', 'Yarn Store - ') WHERE location LIKE 'YARN - %' OR location LIKE 'Main Store - %'");
+      await pool.execute("UPDATE cone_item_codes SET location = REPLACE(REPLACE(location, 'YARN - ', 'Yarn Store - '), 'Main Store - ', 'Yarn Store - ') WHERE location LIKE 'YARN - %' OR location LIKE 'Main Store - %'");
+      await pool.execute("UPDATE cone_add SET location = REPLACE(REPLACE(location, 'YARN - ', 'Yarn Store - '), 'Main Store - ', 'Yarn Store - ') WHERE location LIKE 'YARN - %' OR location LIKE 'Main Store - %'");
+      await pool.execute("UPDATE cone_return SET return_location = REPLACE(REPLACE(return_location, 'YARN - ', 'Yarn Store - '), 'Main Store - ', 'Yarn Store - ') WHERE return_location LIKE 'YARN - %' OR return_location LIKE 'Main Store - %'");
+
+      // Auto-sync referenced yarn locations into warehouse_locations table so database and frontend match 100%
+      await pool.execute(`
+        INSERT INTO warehouse_locations (code, warehouse, capacity)
+        SELECT DISTINCT 
+          IF(location LIKE 'Yarn Store - %', location, CONCAT('Yarn Store - ', location)) AS code,
+          'Yarn Store' AS warehouse,
+          54 AS capacity
+        FROM cone_materials 
+        WHERE location IS NOT NULL AND location != '' AND location != 'N/A'
+        ON DUPLICATE KEY UPDATE warehouse = 'Yarn Store'
+      `);
+      await pool.execute(`
+        INSERT INTO warehouse_locations (code, warehouse, capacity)
+        SELECT DISTINCT 
+          IF(return_location LIKE 'Yarn Store - %', return_location, CONCAT('Yarn Store - ', return_location)) AS code,
+          'Yarn Store' AS warehouse,
+          54 AS capacity
+        FROM cone_return 
+        WHERE return_location IS NOT NULL AND return_location != '' AND return_location != 'N/A'
+        ON DUPLICATE KEY UPDATE warehouse = 'Yarn Store'
+      `);
+    } catch (_) { }
+
     // Table 2: cone_add (Stock Entry / Purchases)
     await pool.execute(`
       CREATE TABLE IF NOT EXISTS cone_add (
@@ -70,6 +102,7 @@ export const initConeTables = async () => {
         price           DOUBLE DEFAULT 0,
         cone_pcs        DOUBLE NOT NULL,
         total_amount    DOUBLE DEFAULT 0,
+        meter           VARCHAR(50) DEFAULT '',
         remarks         TEXT,
         created_by      VARCHAR(255) DEFAULT '',
         created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -78,6 +111,9 @@ export const initConeTables = async () => {
         INDEX idx_ca_supplier (supplier_name)
       )
     `);
+    try {
+      await pool.execute(`ALTER TABLE cone_add ADD COLUMN meter VARCHAR(50) DEFAULT ''`);
+    } catch (_) { }
 
     // Table 3: issue_cone
     await pool.execute(`
@@ -100,6 +136,9 @@ export const initConeTables = async () => {
         INDEX idx_ic_date (issue_date)
       )
     `);
+    try {
+      await pool.execute(`ALTER TABLE issue_cone ADD COLUMN meter VARCHAR(50) DEFAULT ''`);
+    } catch (_) { }
 
     // Table 4: material_detail_cone (Live Aggregated Stock Ledger)
     await pool.execute(`
@@ -145,16 +184,31 @@ export const initConeTables = async () => {
     // Safely ensure new columns exist for existing databases
     try {
       await pool.execute("ALTER TABLE cone_return ADD COLUMN returned_by VARCHAR(255) DEFAULT ''");
-    } catch (_) {}
+    } catch (_) { }
     try {
       await pool.execute("ALTER TABLE cone_return ADD COLUMN empty_cone_pcs DOUBLE DEFAULT 0");
-    } catch (_) {}
+    } catch (_) { }
     try {
       await pool.execute("ALTER TABLE cone_return ADD COLUMN partial_cone_pcs DOUBLE DEFAULT 0");
-    } catch (_) {}
+    } catch (_) { }
     try {
       await pool.execute("ALTER TABLE cone_return ADD COLUMN return_type VARCHAR(50) DEFAULT 'MIXED'");
-    } catch (_) {}
+    } catch (_) { }
+    try {
+      await pool.execute("ALTER TABLE cone_materials ADD COLUMN location VARCHAR(255) DEFAULT ''");
+    } catch (_) { }
+    try {
+      await pool.execute("ALTER TABLE cone_item_codes ADD COLUMN location VARCHAR(255) DEFAULT ''");
+    } catch (_) { }
+
+    // Ensure default YARN warehouse location exists
+    try {
+      await pool.execute(`
+        INSERT INTO warehouse_locations (code, warehouse, capacity)
+        VALUES ('YARN - RACK 1', 'YARN', 54)
+        ON DUPLICATE KEY UPDATE capacity = 54
+      `);
+    } catch (_) { }
 
     console.log('[CONE MODULE] 5 independent cone tables and sequence registry initialized.');
   } catch (err) {
@@ -180,6 +234,39 @@ export const getNextConeSequence = async (connection, sequenceName) => {
     throw new Error(`Sequence '${sequenceName}' not initialized`);
   }
   return rows[0].current_val;
+};
+
+/**
+ * Ensure a warehouse location code exists in warehouse_locations table.
+ * Defaults to 'YARN' warehouse and capacity 54 for yarn racks.
+ */
+export const ensureWarehouseLocation = async (rawLoc, defaultWh = 'Yarn Store', defaultCap = 54) => {
+  if (!rawLoc || !String(rawLoc).trim()) return;
+  const str = String(rawLoc).trim().replace(/\(\d+\s*pkts?\)/gi, '').trim();
+  if (!str || str.toLowerCase() === 'n/a' || str.toLowerCase() === 'null') return;
+
+  const warehouse = 'Yarn Store';
+  let rackPart = str.replace(/^(?:(?:main\s*store|yarn(?:\s*store)?|warehouse\s*\d+|hall\s*\d+)\s*[-–—:]\s*)+/gi, '').trim();
+  if (!rackPart) rackPart = 'RACK 1';
+  if (!rackPart.toUpperCase().startsWith('RACK') && !rackPart.toUpperCase().startsWith('SHELF') && !rackPart.toUpperCase().startsWith('FLOOR')) {
+    rackPart = `RACK ${rackPart.toUpperCase()}`;
+  } else {
+    rackPart = rackPart.toUpperCase();
+  }
+
+  const code = `Yarn Store - ${rackPart}`;
+
+  try {
+    await pool.execute(`
+      INSERT INTO warehouse_locations (code, warehouse, capacity)
+      VALUES (?, 'Yarn Store', ?)
+      ON DUPLICATE KEY UPDATE
+        warehouse = 'Yarn Store',
+        capacity = IF(capacity IS NULL OR capacity = 0, VALUES(capacity), capacity)
+    `, [code, defaultCap]);
+  } catch (err) {
+    console.warn('[CONE] Could not auto-insert warehouse_location:', err.message);
+  }
 };
 
 /**
@@ -217,6 +304,13 @@ export const getConeMaterialsSql = async () => {
       m.description,
       m.created_at,
       m.updated_at,
+      COALESCE(
+        NULLIF(m.location, ''),
+        NULLIF(cic.location, ''),
+        (SELECT ca.location FROM cone_add ca WHERE ca.cone_item_code = m.cone_item_code AND ca.location != '' ORDER BY ca.id DESC LIMIT 1),
+        (SELECT cr.return_location FROM cone_return cr WHERE cr.cone_item_code = m.cone_item_code AND cr.return_location != '' ORDER BY cr.id DESC LIMIT 1),
+        'Yarn Store - RACK 1'
+      ) AS location,
       COALESCE(cic.item_name, m.cone_material_name) as item_name,
       COALESCE(cic.cone_no, '') as cone_no,
       COALESCE(cic.shade, '') as shade,
@@ -224,7 +318,8 @@ export const getConeMaterialsSql = async () => {
       COALESCE(s.total_purchased_pcs, 0) as total_purchased_pcs,
       COALESCE(s.total_issued_pcs, 0) as total_issued_pcs,
       COALESCE(s.total_returned_pcs, 0) as total_returned_pcs,
-      COALESCE(s.available_cone_pcs, 0) as available_cone_pcs
+      COALESCE(s.available_cone_pcs, 0) as available_cone_pcs,
+      COALESCE((SELECT SUM(cr.partial_cone_pcs) FROM cone_return cr WHERE cr.cone_item_code = m.cone_item_code), 0) as total_partial_cones
     FROM cone_materials m
     LEFT JOIN cone_item_codes cic ON m.cone_item_code = cic.cone_item_code
     LEFT JOIN material_detail_cone s ON m.cone_item_code = s.cone_item_code
@@ -301,6 +396,7 @@ export const addConeStockSql = async ({
   price = 0,
   cone_pcs,
   total_amount = 0,
+  meter = '',
   remarks = '',
   created_by = ''
 }) => {
@@ -386,8 +482,8 @@ export const addConeStockSql = async ({
     // 1. Record purchase entry in cone_add
     const [addRes] = await connection.execute(
       `INSERT INTO cone_add 
-       (cone_item_code, supplier_name, bill_no, location, purchase_date, price, cone_pcs, total_amount, remarks, created_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (cone_item_code, supplier_name, bill_no, location, purchase_date, price, cone_pcs, total_amount, meter, remarks, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         targetCode,
         String(supplier_name).trim(),
@@ -397,6 +493,7 @@ export const addConeStockSql = async ({
         numPrice,
         qty,
         numTotalAmount,
+        String(meter || '').trim(),
         String(remarks || '').trim(),
         String(created_by || '').trim()
       ]
@@ -424,7 +521,28 @@ export const addConeStockSql = async ({
       );
     }
 
+    // Update location in cone_materials and cone_item_codes so it is permanently remembered
+    if (location && String(location).trim()) {
+      const cleanLoc = String(location).trim();
+      try {
+        await connection.execute(
+          'UPDATE cone_materials SET location = ? WHERE cone_item_code = ?',
+          [cleanLoc, targetCode]
+        );
+      } catch (_) { }
+      try {
+        await connection.execute(
+          'UPDATE cone_item_codes SET location = ? WHERE cone_item_code = ?',
+          [cleanLoc, targetCode]
+        );
+      } catch (_) { }
+    }
+
     await connection.commit();
+
+    if (location && String(location).trim()) {
+      await ensureWarehouseLocation(String(location).trim(), 'YARN', 54);
+    }
 
     return {
       id: addRes.insertId,
@@ -436,7 +554,8 @@ export const addConeStockSql = async ({
       supplier_name,
       bill_no,
       location,
-      purchase_date
+      purchase_date,
+      meter
     };
   } catch (err) {
     await connection.rollback();
@@ -456,6 +575,9 @@ export const getConeAddHistorySql = async ({ search = '', supplier = '', locatio
       a.cone_item_code,
       m.cone_material_name,
       m.unit,
+      COALESCE(cic.shade, '') as shade,
+      COALESCE(cic.cone_no, '') as cone_no,
+      COALESCE(cic.item_name, '') as item_name,
       a.supplier_name,
       a.bill_no,
       a.location,
@@ -463,19 +585,21 @@ export const getConeAddHistorySql = async ({ search = '', supplier = '', locatio
       a.price,
       a.cone_pcs,
       a.total_amount,
+      a.meter,
       a.remarks,
       a.created_by,
       a.created_at
     FROM cone_add a
     LEFT JOIN cone_materials m ON a.cone_item_code = m.cone_item_code
+    LEFT JOIN cone_item_codes cic ON a.cone_item_code = cic.cone_item_code
     WHERE 1=1
   `;
   const params = [];
 
   if (search && search.trim()) {
     const s = `%${search.trim()}%`;
-    query += ` AND (a.cone_item_code LIKE ? OR m.cone_material_name LIKE ? OR a.supplier_name LIKE ? OR a.bill_no LIKE ?)`;
-    params.push(s, s, s, s);
+    query += ` AND (a.cone_item_code LIKE ? OR m.cone_material_name LIKE ? OR cic.item_name LIKE ? OR cic.shade LIKE ? OR a.supplier_name LIKE ? OR a.bill_no LIKE ?)`;
+    params.push(s, s, s, s, s, s);
   }
   if (supplier && supplier.trim()) {
     query += ` AND a.supplier_name = ?`;
@@ -505,6 +629,7 @@ export const issueConeMaterialSql = async ({
   department_location = '',
   supervisor_name = '',
   material_cone_detail = '',
+  meter = '',
   remarks = '',
   created_by = ''
 }) => {
@@ -555,13 +680,14 @@ export const issueConeMaterialSql = async ({
     // 3. Insert into issue_cone
     const [res] = await connection.execute(
       `INSERT INTO issue_cone
-       (issue_no, issue_date, cone_item_code, issue_cone_pcs, receiver_name, issue_name, department_location, material_cone_detail, remarks, created_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (issue_no, issue_date, cone_item_code, issue_cone_pcs, meter, receiver_name, issue_name, department_location, material_cone_detail, remarks, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         issueNo,
         issueDate,
         targetCode,
         qty,
+        String(meter || '').trim(),
         String(receiver_name).trim(),
         String(issue_name).trim(),
         String(department_location || '').trim(),
@@ -588,6 +714,7 @@ export const issueConeMaterialSql = async ({
       issue_date: issueDate,
       cone_item_code: targetCode,
       issue_cone_pcs: qty,
+      meter: String(meter || '').trim(),
       receiver_name: String(receiver_name).trim(),
       issue_name: String(issue_name).trim(),
       supervisor_name: finalSupervisor,
@@ -614,7 +741,10 @@ export const getConeIssuesSql = async ({ search = '', receiver = '', date = '' }
       i.cone_item_code,
       m.cone_material_name,
       m.unit,
+      COALESCE(cic.shade, '') as shade,
+      COALESCE(cic.cone_no, '') as cone_no,
       i.issue_cone_pcs,
+      i.meter,
       i.receiver_name,
       i.issue_name,
       i.department_location,
@@ -627,6 +757,7 @@ export const getConeIssuesSql = async ({ search = '', receiver = '', date = '' }
       (i.issue_cone_pcs - COALESCE(SUM(r.return_cone_pcs), 0)) as remaining_returnable_pcs
     FROM issue_cone i
     LEFT JOIN cone_materials m ON i.cone_item_code = m.cone_item_code
+    LEFT JOIN cone_item_codes cic ON i.cone_item_code = cic.cone_item_code
     LEFT JOIN cone_return r ON i.issue_no = r.issue_no
     WHERE 1=1
   `;
@@ -814,7 +945,28 @@ export const returnConeMaterialSql = async ({
       [qty, qty, targetCode]
     );
 
+    // Update location in cone_materials and cone_item_codes so warehouse rack is remembered
+    if (return_location && String(return_location).trim()) {
+      const cleanLoc = String(return_location).trim();
+      try {
+        await connection.execute(
+          'UPDATE cone_materials SET location = COALESCE(NULLIF(location, ""), ?) WHERE cone_item_code = ?',
+          [cleanLoc, targetCode]
+        );
+      } catch (_) { }
+      try {
+        await connection.execute(
+          'UPDATE cone_item_codes SET location = COALESCE(NULLIF(location, ""), ?) WHERE cone_item_code = ?',
+          [cleanLoc, targetCode]
+        );
+      } catch (_) { }
+    }
+
     await connection.commit();
+
+    if (return_location && String(return_location).trim()) {
+      await ensureWarehouseLocation(String(return_location).trim(), 'YARN', 54);
+    }
 
     return {
       id: res.insertId,
@@ -828,6 +980,9 @@ export const returnConeMaterialSql = async ({
       receiver_name: finalReturnedBy,
       returned_by: finalReturnedBy,
       received_by: String(received_by).trim(),
+      return_location: String(return_location || '').trim(),
+      return_date: retDate,
+      remarks: String(remarks || '').trim(),
       remaining_returnable: remainingReturnable - qty
     };
   } catch (err) {
@@ -922,6 +1077,10 @@ export const getConeMaterialDetailsSql = async ({ search = '', supplier = '', lo
       m.unit,
       m.description,
       m.created_at,
+      cic.item_name,
+      cic.shade,
+      cic.cone_no,
+      cic.brand,
       COALESCE(s.total_purchased_pcs, 0) as total_purchased_pcs,
       COALESCE(s.total_issued_pcs, 0) as total_issued_pcs,
       COALESCE(s.total_returned_pcs, 0) as total_returned_pcs,
@@ -932,6 +1091,7 @@ export const getConeMaterialDetailsSql = async ({ search = '', supplier = '', lo
       latest.price as purchase_price,
       latest.purchase_date as last_purchase_date
     FROM cone_materials m
+    LEFT JOIN cone_item_codes cic ON m.cone_item_code = cic.cone_item_code
     LEFT JOIN material_detail_cone s ON m.cone_item_code = s.cone_item_code
     LEFT JOIN (
       SELECT 
@@ -954,8 +1114,8 @@ export const getConeMaterialDetailsSql = async ({ search = '', supplier = '', lo
 
   if (search && search.trim()) {
     const s = `%${search.trim()}%`;
-    query += ` AND (m.cone_item_code LIKE ? OR m.cone_material_name LIKE ? OR latest.supplier_name LIKE ? OR latest.bill_no LIKE ?)`;
-    params.push(s, s, s, s);
+    query += ` AND (m.cone_item_code LIKE ? OR m.cone_material_name LIKE ? OR cic.item_name LIKE ? OR cic.shade LIKE ? OR latest.supplier_name LIKE ? OR latest.bill_no LIKE ?)`;
+    params.push(s, s, s, s, s, s);
   }
   if (supplier && supplier.trim()) {
     query += ` AND latest.supplier_name = ?`;
@@ -978,7 +1138,7 @@ export const getConeMaterialDetailsSql = async ({ search = '', supplier = '', lo
 export const getConeMaterialFullHistorySql = async (itemCode) => {
   const cleanCode = String(itemCode).trim().toUpperCase();
 
-  // 1. Material & Stock
+  // 1. Material & Stock + Latest supplier / price
   const [matRows] = await pool.execute(`
     SELECT 
       m.id,
@@ -987,15 +1147,41 @@ export const getConeMaterialFullHistorySql = async (itemCode) => {
       m.unit,
       m.description,
       m.created_at,
+      cic.item_name,
+      cic.shade,
+      cic.cone_no,
+      cic.brand,
       COALESCE(s.total_purchased_pcs, 0) as total_purchased_pcs,
       COALESCE(s.total_issued_pcs, 0) as total_issued_pcs,
       COALESCE(s.total_returned_pcs, 0) as total_returned_pcs,
-      COALESCE(s.available_cone_pcs, 0) as available_cone_pcs
+      COALESCE(s.available_cone_pcs, 0) as available_cone_pcs,
+      latest.supplier_name,
+      latest.bill_no,
+      latest.location,
+      latest.price as purchase_price,
+      latest.purchase_date as last_purchase_date
     FROM cone_materials m
+    LEFT JOIN cone_item_codes cic ON m.cone_item_code = cic.cone_item_code
     LEFT JOIN material_detail_cone s ON m.cone_item_code = s.cone_item_code
+    LEFT JOIN (
+      SELECT 
+        a1.cone_item_code,
+        a1.supplier_name,
+        a1.bill_no,
+        a1.location,
+        a1.price,
+        a1.purchase_date
+      FROM cone_add a1
+      INNER JOIN (
+        SELECT cone_item_code, MAX(id) as max_id
+        FROM cone_add
+        WHERE cone_item_code = ?
+        GROUP BY cone_item_code
+      ) a2 ON a1.id = a2.max_id
+    ) latest ON m.cone_item_code = latest.cone_item_code
     WHERE m.cone_item_code = ?
     LIMIT 1
-  `, [cleanCode]);
+  `, [cleanCode, cleanCode]);
 
   if (!matRows || matRows.length === 0) {
     throw new Error(`Cone material "${cleanCode}" not found`);
@@ -1025,4 +1211,46 @@ export const getConeMaterialFullHistorySql = async (itemCode) => {
     issues: issues || [],
     returns: returns || []
   };
+};
+
+/**
+ * Fetch distinct staff names (receivers, supervisors, issuers) for Yarn auto-suggestions
+ */
+export const getConeStaffSuggestionsSql = async () => {
+  try {
+    const [receivers] = await pool.execute(`
+      SELECT TRIM(receiver_name) as name
+      FROM issue_cone 
+      WHERE receiver_name IS NOT NULL AND TRIM(receiver_name) != ''
+      GROUP BY TRIM(receiver_name)
+      ORDER BY MAX(id) DESC LIMIT 50
+    `);
+
+    const [supervisors] = await pool.execute(`
+      SELECT name FROM (
+        SELECT TRIM(material_cone_detail) as name, MAX(id) as mid FROM issue_cone WHERE material_cone_detail IS NOT NULL AND TRIM(material_cone_detail) != '' GROUP BY TRIM(material_cone_detail)
+        UNION ALL
+        SELECT TRIM(receiver_name) as name, MAX(id) as mid FROM issue_cone WHERE receiver_name IS NOT NULL AND TRIM(receiver_name) != '' GROUP BY TRIM(receiver_name)
+        UNION ALL
+        SELECT TRIM(returned_by) as name, MAX(id) as mid FROM cone_return WHERE returned_by IS NOT NULL AND TRIM(returned_by) != '' GROUP BY TRIM(returned_by)
+      ) t WHERE name != '' GROUP BY name ORDER BY MAX(mid) DESC LIMIT 50
+    `);
+
+    const [issuers] = await pool.execute(`
+      SELECT TRIM(issue_name) as name
+      FROM issue_cone 
+      WHERE issue_name IS NOT NULL AND TRIM(issue_name) != ''
+      GROUP BY TRIM(issue_name)
+      ORDER BY MAX(id) DESC LIMIT 50
+    `);
+
+    return {
+      receivers: (receivers || []).map(r => r.name).filter(Boolean),
+      supervisors: (supervisors || []).map(s => s.name).filter(Boolean),
+      issuers: (issuers || []).map(i => i.name).filter(Boolean)
+    };
+  } catch (err) {
+    console.warn('[CONE] staff suggestions query warn:', err.message);
+    return { receivers: [], supervisors: [], issuers: [] };
+  }
 };

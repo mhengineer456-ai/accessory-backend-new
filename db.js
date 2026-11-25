@@ -513,6 +513,7 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
   try { await pool.execute(`ALTER TABLE zip ADD COLUMN Material_Received_By VARCHAR(255) DEFAULT ''`); } catch (_) { }
   try { await pool.execute(`ALTER TABLE zip ADD COLUMN Material_Received_Date VARCHAR(100) DEFAULT ''`); } catch (_) { }
   try { await pool.execute(`ALTER TABLE zip ADD COLUMN Supplier_Name VARCHAR(255) DEFAULT ''`); } catch (_) { }
+  try { await pool.execute(`ALTER TABLE zip ADD COLUMN Supplier_Entry_Person VARCHAR(255) DEFAULT ''`); } catch (_) { }
   try { await pool.execute(`ALTER TABLE zip ADD COLUMN Material_Entry_Date VARCHAR(100) DEFAULT ''`); } catch (_) { }
   // Add PO number column to zip
   try { await pool.execute(`ALTER TABLE zip ADD COLUMN po_number VARCHAR(30) DEFAULT ''`); } catch (_) { }
@@ -528,6 +529,7 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
   try { await pool.execute(`ALTER TABLE doori DROP INDEX lot_number`); } catch (_) { }
   // Add version column to doori so duplicate lots show as Version 1, Version 2, etc.
   try { await pool.execute(`ALTER TABLE doori ADD COLUMN version INT DEFAULT 1`); } catch (_) { }
+  try { await pool.execute(`ALTER TABLE doori ADD COLUMN Supplier_Entry_Person VARCHAR(255) DEFAULT ''`); } catch (_) { }
   // Seed PO counters if missing
   try { await pool.execute(`INSERT IGNORE INTO settings (setting_key, setting_value) VALUES ('zip_po_counter', '0')`); } catch (_) { }
   try { await pool.execute(`INSERT IGNORE INTO settings (setting_key, setting_value) VALUES ('doori_po_counter', '0')`); } catch (_) { }
@@ -555,6 +557,7 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
     Material_Received_By VARCHAR(255) DEFAULT '',
     Material_Received_Date VARCHAR(100) DEFAULT '',
     Supplier_Name        VARCHAR(255) DEFAULT '',
+    Supplier_Entry_Person VARCHAR(255) DEFAULT '',
     Material_Entry_Date  VARCHAR(100) DEFAULT '',
     dori_payload         LONGTEXT
   )`);
@@ -607,6 +610,9 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
     XXL INT,
     Total_Pcs INT
   )`);
+  try {
+    await pool.execute('ALTER TABLE cutting_header ADD COLUMN updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP');
+  } catch (_) { }
 
   // Returnable Gate Pass (RGP) Table
   await pool.execute(`CREATE TABLE IF NOT EXISTS rgp (
@@ -2861,26 +2867,22 @@ export const createScanEntry = async (scan) => {
   const now = new Date().toISOString().replace('T', ' ').substring(0, 19);
 
   if (scan.scan_type === 'gate_entry') {
-    // Update doori table
+    // Update doori table — only gate entry fields
     await pool.execute(
       `UPDATE doori SET
          Gate_Entry_Person = ?,
-         Gate_Entry_Date   = ?,
-         Supplier_Name     = ?,
-         Material_Entry_Date = ?
+         Gate_Entry_Date   = ?
        WHERE LOWER(Lot_Number) = LOWER(?)`,
-      [scan.person_name, now, scan.supplier_name, now, lotNo]
+      [scan.person_name, now, lotNo]
     );
     // Update zip table — only update the latest row for this lot (highest id)
     await pool.execute(
       `UPDATE zip SET
          Gate_Entry_Person = ?,
-         Gate_Entry_Date   = ?,
-         Supplier_Name     = ?,
-         Material_Entry_Date = ?
+         Gate_Entry_Date   = ?
        WHERE id = (SELECT max_id FROM (SELECT MAX(id) as max_id FROM zip WHERE LOWER(Lot_Number) = LOWER(?)) AS sub)`,
-      [scan.person_name, now, scan.supplier_name, now, lotNo]
-    ).catch(() => { }); // zip may not have these columns yet — added below
+      [scan.person_name, now, lotNo]
+    ).catch(() => { });
 
   } else if (scan.scan_type === 'material_in') {
     await pool.execute(
@@ -2902,18 +2904,20 @@ export const createScanEntry = async (scan) => {
   } else if (scan.scan_type === 'supplier_entry') {
     await pool.execute(
       `UPDATE doori SET
-         Supplier_Name       = ?,
-         Material_Entry_Date = ?
+         Supplier_Name         = COALESCE(NULLIF(?, ''), Supplier_Name),
+         Supplier_Entry_Person = ?,
+         Material_Entry_Date   = ?
        WHERE LOWER(Lot_Number) = LOWER(?)`,
-      [scan.supplier_name, now, lotNo]
+      [scan.supplier_name, scan.person_name, now, lotNo]
     );
     // Update only the latest zip row for this lot
     await pool.execute(
       `UPDATE zip SET
-         Supplier_Name       = ?,
-         Material_Entry_Date = ?
+         Supplier_Name         = COALESCE(NULLIF(?, ''), Supplier_Name),
+         Supplier_Entry_Person = ?,
+         Material_Entry_Date   = ?
        WHERE id = (SELECT max_id FROM (SELECT MAX(id) as max_id FROM zip WHERE LOWER(Lot_Number) = LOWER(?)) AS sub)`,
-      [scan.supplier_name, now, lotNo]
+      [scan.supplier_name, scan.person_name, now, lotNo]
     ).catch(() => { });
   } else if (scan.scan_type === 'rgp_entry') {
     // Outward gate pass issue
@@ -2982,10 +2986,10 @@ export const getAllDooriOrders = async () => {
       d.id,
       d.Lot_Number,
       d.version,
-      d.Garment_Type,
-      d.Style,
-      d.Fabric,
-      d.Total_Pieces,
+      COALESCE(NULLIF(d.Garment_Type, ''), NULLIF(ch.Garment_Type, ''), NULLIF(ds.category, ''), '') as Garment_Type,
+      COALESCE(NULLIF(d.Style, ''), NULLIF(ch.Style, ''), NULLIF(ds.style, ''), '') as Style,
+      COALESCE(NULLIF(d.Fabric, ''), NULLIF(ch.Fabric, ''), NULLIF(ds.fabricType, ''), '') as Fabric,
+      COALESCE(NULLIF(d.Total_Pieces, 0), NULLIF(ch.Cutting_Qty, 0), NULLIF(ch.Stitching_Issue_Qty, 0), 0) as Total_Pieces,
       d.Issue_Date,
       d.Timestamp,
       d.Supervisor,
@@ -3000,9 +3004,17 @@ export const getAllDooriOrders = async () => {
       d.Material_Received_By,
       d.Material_Received_Date,
       d.Supplier_Name,
+      d.Supplier_Entry_Person,
       d.Material_Entry_Date,
-      d.dori_payload
+      d.dori_payload,
+      COALESCE(NULLIF(ch.Garment_Type, ''), NULLIF(ds.category, ''), NULLIF(d.Garment_Type, ''), '') as ch_garment,
+      COALESCE(NULLIF(ch.Style, ''), NULLIF(ds.style, ''), NULLIF(d.Style, ''), '') as ch_style,
+      COALESCE(NULLIF(ch.Fabric, ''), NULLIF(ds.fabricType, ''), NULLIF(d.Fabric, ''), '') as ch_fabric,
+      COALESCE(NULLIF(ch.Party_Name, ''), NULLIF(ds.brand, ''), '') as Brand,
+      COALESCE(NULLIF(ch.Cutting_Qty, 0), NULLIF(ch.Stitching_Issue_Qty, 0), NULLIF(d.Total_Pieces, 0), 0) as Total_Pieces_CH
     FROM doori d
+    LEFT JOIN cutting_header ch ON LOWER(TRIM(d.Lot_Number)) = LOWER(TRIM(ch.Lot_Number))
+    LEFT JOIN designs ds ON LOWER(TRIM(d.Lot_Number)) = LOWER(TRIM(ds.id))
     ORDER BY d.Lot_Number ASC, d.version ASC
   `);
   return rows;
@@ -3016,10 +3028,10 @@ export const getAllZipOrders = async () => {
       z.id,
       z.Lot_Number,
       z.version,
-      z.Garment_Type,
-      z.Style,
-      z.Fabric,
-      z.Total_Pieces,
+      COALESCE(NULLIF(z.Garment_Type, ''), NULLIF(ch.Garment_Type, ''), NULLIF(ds.category, ''), '') as Garment_Type,
+      COALESCE(NULLIF(z.Style, ''), NULLIF(ch.Style, ''), NULLIF(ds.style, ''), '') as Style,
+      COALESCE(NULLIF(z.Fabric, ''), NULLIF(ch.Fabric, ''), NULLIF(ds.fabricType, ''), '') as Fabric,
+      COALESCE(NULLIF(z.Total_Pieces, 0), NULLIF(ch.Cutting_Qty, 0), NULLIF(ch.Stitching_Issue_Qty, 0), 0) as Total_Pieces,
       z.Issue_Date,
       z.Supervisor,
       z.Priority,
@@ -3035,54 +3047,63 @@ export const getAllZipOrders = async () => {
       z.Material_Received_By,
       z.Material_Received_Date,
       z.Supplier_Name,
+      z.Supplier_Entry_Person,
       z.Material_Entry_Date,
       z.Saved_At,
       z.zip_payload,
-      COALESCE(ch.Garment_Type, z.Garment_Type, '') as ch_garment,
-      COALESCE(ch.Style, z.Style, '') as ch_style,
-      COALESCE(ch.Fabric, z.Fabric, '') as ch_fabric,
-      COALESCE(ch.Party_Name, '') as Brand,
-      COALESCE(ch.Cutting_Qty, ch.Stitching_Issue_Qty, z.Total_Pieces, 0) as Total_Pieces_CH
+      COALESCE(NULLIF(ch.Garment_Type, ''), NULLIF(ds.category, ''), NULLIF(z.Garment_Type, ''), '') as ch_garment,
+      COALESCE(NULLIF(ch.Style, ''), NULLIF(ds.style, ''), NULLIF(z.Style, ''), '') as ch_style,
+      COALESCE(NULLIF(ch.Fabric, ''), NULLIF(ds.fabricType, ''), NULLIF(z.Fabric, ''), '') as ch_fabric,
+      COALESCE(NULLIF(ch.Party_Name, ''), NULLIF(ds.brand, ''), '') as Brand,
+      COALESCE(NULLIF(ch.Cutting_Qty, 0), NULLIF(ch.Stitching_Issue_Qty, 0), NULLIF(z.Total_Pieces, 0), 0) as Total_Pieces_CH
     FROM zip z
-    LEFT JOIN cutting_header ch ON z.Lot_Number = ch.Lot_Number
+    LEFT JOIN cutting_header ch ON LOWER(TRIM(z.Lot_Number)) = LOWER(TRIM(ch.Lot_Number))
+    LEFT JOIN designs ds ON LOWER(TRIM(z.Lot_Number)) = LOWER(TRIM(ds.id))
     ORDER BY z.Lot_Number ASC, z.version ASC
   `);
   return rows;
 };
 
 
-export const updateCuttingHeaderPayload = async (lotNo, payload) => {
+export const updateCuttingHeaderPayload = async (lotNo, payload, extraFields = {}) => {
   // 1. Update the JSON payload column in cutting_header
   await pool.execute(
-    'UPDATE cutting_header SET zip_payload = ? WHERE Lot_Number = ?',
+    'UPDATE cutting_header SET zip_payload = ? WHERE LOWER(TRIM(Lot_Number)) = LOWER(TRIM(?))',
     [payload, lotNo]
   );
 
   // 2. Also upsert structured data into the dedicated zip table
   try {
     const parsed = typeof payload === 'string' ? JSON.parse(payload) : payload;
-    await upsertZipOrder(lotNo, parsed, payload);
+    await upsertZipOrder(lotNo, parsed, payload, extraFields);
   } catch (e) {
     console.warn('[DB] Could not upsert zip table:', e.message);
   }
 };
 
-export const upsertZipOrder = async (lotNo, data, rawPayload) => {
-  // Resolve garment info from cutting_header
-  const [cutting] = await pool.execute('SELECT * FROM cutting_header WHERE Lot_Number = ?', [lotNo]);
+export const upsertZipOrder = async (lotNo, data, rawPayload, extraFields = {}) => {
+  // Resolve garment info from cutting_header or designs
+  const [cutting] = await pool.execute('SELECT * FROM cutting_header WHERE LOWER(TRIM(Lot_Number)) = LOWER(TRIM(?))', [lotNo]);
   const cutRow = cutting[0] || {};
+  const [designs] = await pool.execute('SELECT * FROM designs WHERE LOWER(TRIM(id)) = LOWER(TRIM(?))', [lotNo]);
+  const designRow = designs[0] || {};
 
   const selPlacements = JSON.stringify(data.selectedPlacements || []);
   const plQty = JSON.stringify(data.placementQuantities || {});
   const plZipTypes = JSON.stringify(data.placementZipTypes || {});
   const zipSel = JSON.stringify(data.zipSelections || {});
   const zipQuality = JSON.stringify(data.zipQualityData || []);
-  const totalPieces = parseInt(cutRow.Cutting_Qty || cutRow.Stitching_Issue_Qty) || 0;
+  
+  const garmentType = data.garmentType || extraFields.Garment_Type || extraFields.garmentType || cutRow.Garment_Type || designRow.category || '';
+  const style = data.style || extraFields.Style || extraFields.style || cutRow.Style || designRow.style || '';
+  const fabric = data.fabric || extraFields.Fabric || extraFields.fabric || cutRow.Fabric || designRow.fabricType || '';
+  const totalPieces = parseInt(data.totalPieces || extraFields.Total_Pieces || extraFields.totalPieces || cutRow.Cutting_Qty || cutRow.Stitching_Issue_Qty || designRow.targetPieces) || 0;
+  const supplierName = data.supplier || extraFields.Supplier_Name || extraFields.supplier || '';
   const payloadStr = typeof rawPayload === 'string' ? rawPayload : JSON.stringify(rawPayload || data);
 
   // Count how many orders already exist for this lot to compute the next version number
   const [[{ existingCount }]] = await pool.execute(
-    'SELECT COUNT(*) as existingCount FROM zip WHERE Lot_Number = ?',
+    'SELECT COUNT(*) as existingCount FROM zip WHERE LOWER(TRIM(Lot_Number)) = LOWER(TRIM(?))',
     [lotNo]
   );
   const nextVersion = parseInt(existingCount) + 1;
@@ -3093,14 +3114,14 @@ export const upsertZipOrder = async (lotNo, data, rawPayload) => {
     `INSERT INTO zip (
        Lot_Number, version, Garment_Type, Style, Fabric, Total_Pieces, Issue_Date, Supervisor, Priority,
        Selected_Placements, Placement_Quantities, Placement_Zip_Types, Zip_Selections, Zip_Quality_Data,
-       Total_Cost, po_number, zip_payload
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       Total_Cost, po_number, zip_payload, Supplier_Name
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       lotNo,
       nextVersion,
-      cutRow.Garment_Type || '',
-      cutRow.Style || '',
-      cutRow.Fabric || '',
+      garmentType,
+      style,
+      fabric,
       totalPieces,
       data.issueDate || cutRow.Date_of_Issue || '',
       data.supervisor || cutRow.Supervisor || '',
@@ -3112,7 +3133,8 @@ export const upsertZipOrder = async (lotNo, data, rawPayload) => {
       zipQuality,
       parseFloat(data.totalCost || 0),
       data.poNumber || '',
-      payloadStr
+      payloadStr,
+      supplierName
     ]
   );
 };
@@ -3122,19 +3144,27 @@ export const updateDooriPayload = async (lotNo, data) => {
   const poNumber = data.po_number || '';
 
   // Get cutting_header for garment info and fallback supervisor/date
-  const [cutting] = await pool.execute('SELECT * FROM cutting_header WHERE Lot_Number = ?', [lotNo]);
+  const [cutting] = await pool.execute('SELECT * FROM cutting_header WHERE LOWER(TRIM(Lot_Number)) = LOWER(TRIM(?))', [lotNo]);
   const cutRow = cutting[0] || {};
+  const [designs] = await pool.execute('SELECT * FROM designs WHERE LOWER(TRIM(id)) = LOWER(TRIM(?))', [lotNo]);
+  const designRow = designs[0] || {};
 
-  const supervisor = data.Supervisor || data.supervisor || cutRow.Supervisor || '';
-  const issueDate = data.Issue_Date || data.issueDate || cutRow.Date_of_Issue || cutRow.JobOrder_Date || '';
-  const garmentType = cutRow.Garment_Type || '';
-  const style = cutRow.Style || '';
-  const fabric = cutRow.Fabric || '';
-  const totalPieces = parseInt(cutRow.Cutting_Qty || cutRow.Stitching_Issue_Qty) || 0;
+  let doriPayloadObj = {};
+  try {
+    doriPayloadObj = typeof data.dori_payload === 'string' ? JSON.parse(data.dori_payload) : (data.dori_payload || {});
+  } catch (_) {}
+
+  const supervisor = data.Supervisor || data.supervisor || doriPayloadObj.supervisor || cutRow.Supervisor || '';
+  const supplierName = data.Supplier_Name || data.supplier || doriPayloadObj.supplier || '';
+  const issueDate = data.Issue_Date || data.issueDate || doriPayloadObj.issueDate || cutRow.Date_of_Issue || cutRow.JobOrder_Date || '';
+  const garmentType = data.Garment_Type || data.garmentType || doriPayloadObj.garmentType || cutRow.Garment_Type || designRow.category || '';
+  const style = data.Style || data.style || doriPayloadObj.style || cutRow.Style || designRow.style || '';
+  const fabric = data.Fabric || data.fabric || doriPayloadObj.fabric || cutRow.Fabric || designRow.fabricType || '';
+  const totalPieces = parseInt(data.Total_Pieces || data.totalPieces || doriPayloadObj.totalPieces || doriPayloadObj.pieces || cutRow.Cutting_Qty || cutRow.Stitching_Issue_Qty || designRow.targetPieces) || 0;
 
   // Count how many doori orders already exist for this lot to compute next version
   const [[{ existingCount }]] = await pool.execute(
-    'SELECT COUNT(*) as existingCount FROM doori WHERE Lot_Number = ?',
+    'SELECT COUNT(*) as existingCount FROM doori WHERE LOWER(TRIM(Lot_Number)) = LOWER(TRIM(?))',
     [lotNo]
   );
   const nextVersion = parseInt(existingCount) + 1;
@@ -3145,8 +3175,8 @@ export const updateDooriPayload = async (lotNo, data) => {
     `INSERT INTO doori (
        Lot_Number, version, Garment_Type, Style, Fabric, Total_Pieces, Issue_Date, Supervisor,
        dori_payload, Dori_Selections, Selected_Placements, Placement_Quantities, Placement_Dori_Types,
-       Total_Cost, po_number
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       Total_Cost, po_number, Supplier_Name
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       lotNo,
       nextVersion,
@@ -3162,7 +3192,8 @@ export const updateDooriPayload = async (lotNo, data) => {
       data.Placement_Quantities,
       data.Placement_Dori_Types,
       totalCost,
-      poNumber
+      poNumber,
+      supplierName
     ]
   );
 };
