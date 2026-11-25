@@ -136,6 +136,11 @@ import {
   getOldRgpByNumber
 } from './sync_old_rgp.js';
 import {
+  ensureOldDoriTable,
+  syncOldDoriFromGoogleSheet,
+  getOldDooriOrders
+} from './sync_old_dori.js';
+import {
   initConeTables,
   getConeMaterialsSql,
   createConeMaterialSql,
@@ -3511,6 +3516,29 @@ app.post('/api/old-rgp/sync', async (req, res) => {
   }
 });
 
+// ── Old Dori (Google Sheet -> MySQL old_doori -> Frontend Fast Fetch) ────────
+app.get('/api/old-doori', async (req, res) => {
+  try {
+    const { search, limit, offset } = req.query;
+    const data = await getOldDooriOrders({ search, limit, offset });
+    res.status(200).json(data);
+  } catch (err) {
+    console.error('API GET /api/old-doori error:', err.message);
+    res.status(500).json({ error: 'Failed to retrieve old Dori records.' });
+  }
+});
+
+app.post('/api/old-doori/sync', async (req, res) => {
+  try {
+    const { sheetUrl } = req.body || {};
+    const result = await syncOldDoriFromGoogleSheet({ sheetUrl });
+    res.status(200).json(result);
+  } catch (err) {
+    console.error('API POST /api/old-doori/sync error:', err.message);
+    res.status(500).json({ error: err.message || 'Failed to sync old Dori records from Google Sheet.' });
+  }
+});
+
 // POST create new purchase order
 app.post('/api/pos', async (req, res) => {
   try {
@@ -5590,6 +5618,17 @@ const server = app.listen(PORT, HOST, () => {
   setInterval(() => {
     console.log('[Old RGP Sync Worker] Periodic 30-minute sync: checking Google Sheets for new Old RGP entries...');
     syncOldRgpFromGoogleSheet().catch(err => console.warn('[Old RGP Sync Worker] Periodic sync warning:', err.message));
+  }, 30 * 60 * 1000);
+
+  // Background Auto-Sync Old Dori from Google Sheets (dori_google_sheet) to MySQL old_doori
+  setTimeout(() => {
+    console.log('[Old Dori Sync Worker] Initiating startup Old Dori synchronization to MySQL old_doori...');
+    syncOldDoriFromGoogleSheet().catch(err => console.warn('[Old Dori Sync Worker] Startup sync warning:', err.message));
+  }, 15000);
+
+  setInterval(() => {
+    console.log('[Old Dori Sync Worker] Periodic 30-minute sync: checking Google Sheet for updated_at changes...');
+    syncOldDoriFromGoogleSheet().catch(err => console.warn('[Old Dori Sync Worker] Periodic sync warning:', err.message));
   }, 30 * 60 * 1000);
 });
 
