@@ -4442,7 +4442,7 @@ app.post('/api/manual-close-scan', async (req, res) => {
           `INSERT INTO scans (lot_number, scan_type, person_name, material_name, quantity, supplier_name)
            VALUES (?, ?, ?, ?, 0, ?)`,
           [cleanRef, st, cleanPerson, `${type.toUpperCase()} Manual Close`, supplierName || 'Manual Settings']
-        ).catch(() => {});
+        ).catch(() => { });
       }
 
       return res.json({ success: true, message: `${type.toUpperCase()} scan updated by ${cleanPerson}.` });
@@ -4459,7 +4459,7 @@ app.post('/api/manual-close-scan', async (req, res) => {
         `INSERT INTO scans (lot_number, scan_type, person_name, material_name, quantity, supplier_name)
          VALUES (?, ?, ?, ?, 0, ?)`,
         [cleanRef, `po_${nextStatus.toLowerCase().replace(/\s+/g, '_')}`, cleanPerson, 'Generate PO Manual Close', supplierName || 'Manual Settings']
-      ).catch(() => {});
+      ).catch(() => { });
 
       return res.json({ success: true, message: `PO ${cleanRef} marked as ${nextStatus} by ${cleanPerson}.` });
     }
@@ -4478,7 +4478,7 @@ app.post('/api/manual-close-scan', async (req, res) => {
         `INSERT INTO scans (lot_number, scan_type, person_name, material_name, quantity, supplier_name)
          VALUES (?, ?, ?, ?, 0, ?)`,
         [cleanRef, scanType, cleanPerson, 'RGP Manual Close', supplierName || 'Manual Settings']
-      ).catch(() => {});
+      ).catch(() => { });
 
       return res.json({ success: true, message: `RGP ${cleanRef} marked as ${nextStatus} by ${cleanPerson}.` });
     }
@@ -5135,6 +5135,18 @@ app.post('/api/cone-item-codes', async (req, res) => {
     if (!item_name || !String(item_name).trim()) {
       return res.status(400).json({ success: false, error: 'item_name is required' });
     }
+    if (cone_no && String(cone_no).trim()) {
+      const [dupRows] = await pool.execute(
+        'SELECT id, cone_item_code FROM cone_item_codes WHERE LOWER(TRIM(cone_no)) = LOWER(TRIM(?)) LIMIT 1',
+        [String(cone_no).trim()]
+      );
+      if (dupRows.length > 0) {
+        return res.status(409).json({
+          success: false,
+          error: `Cone No "${String(cone_no).trim()}" already exists (Code: ${dupRows[0].cone_item_code}).`
+        });
+      }
+    }
     const result = await addConeItemCodeSql({
       cone_item_code,
       item_name,
@@ -5155,6 +5167,18 @@ app.post('/api/cone-item-codes', async (req, res) => {
 app.put('/api/cone-item-codes/:id', async (req, res) => {
   try {
     const { cone_item_code, item_name, cone_no, shade, unit, brand, rate, remarks } = req.body;
+    if (cone_no && String(cone_no).trim()) {
+      const [dupRows] = await pool.execute(
+        'SELECT id, cone_item_code FROM cone_item_codes WHERE LOWER(TRIM(cone_no)) = LOWER(TRIM(?)) AND id != ? LIMIT 1',
+        [String(cone_no).trim(), req.params.id]
+      );
+      if (dupRows.length > 0) {
+        return res.status(409).json({
+          success: false,
+          error: `Cone No "${String(cone_no).trim()}" already exists (Code: ${dupRows[0].cone_item_code}).`
+        });
+      }
+    }
     const updated = await updateConeItemCodeSql(req.params.id, {
       cone_item_code,
       item_name,
