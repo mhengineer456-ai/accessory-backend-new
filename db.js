@@ -2098,6 +2098,13 @@ export const getAllApprovalRequests = async () => {
 
 export const createApprovalRequest = async (req) => {
   const itemsJson = req.items ? JSON.stringify(req.items) : '[]';
+  // For design_verification, supersede/remove any older pending request for the same Lot so only the latest shows
+  if (req.type === 'design_verification' && req.lotId) {
+    await pool.execute(
+      `DELETE FROM approval_requests WHERE type = 'design_verification' AND status = 'pending' AND LOWER(TRIM(lotId)) = LOWER(TRIM(?))`,
+      [req.lotId]
+    ).catch(() => {});
+  }
   await pool.execute(
     `INSERT INTO approval_requests
       (id,type,status,requesterName,requesterRole,date,lotId,pieces,personName,isReissue,items,materialId,materialName,reason)
