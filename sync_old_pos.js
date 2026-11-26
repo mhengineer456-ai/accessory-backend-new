@@ -34,11 +34,11 @@ export async function ensureOldPurchaseOrdersTable() {
   // Ensure lot_no column and index exist on existing tables
   try {
     await pool.execute(`ALTER TABLE old_purchase_orders ADD COLUMN lot_no VARCHAR(255) DEFAULT 'N/A' AFTER authorized_by`);
-  } catch (_) {}
+  } catch (_) { }
 
   try {
     await pool.execute(`CREATE INDEX idx_opo_lot_no ON old_purchase_orders (lot_no)`);
-  } catch (_) {}
+  } catch (_) { }
 }
 
 export async function syncOldPurchaseOrdersFromGoogleSheet(options = {}) {
@@ -151,25 +151,25 @@ export async function syncOldPurchaseOrdersFromGoogleSheet(options = {}) {
     for (const d of designs) {
       const lot = String(d.name || d.id || '').trim();
       let bom = [];
-      try { bom = typeof d.bom === 'string' ? JSON.parse(d.bom) : (d.bom || []); } catch(_) {}
+      try { bom = typeof d.bom === 'string' ? JSON.parse(d.bom) : (d.bom || []); } catch (_) { }
       for (const b of bom) {
         if (b.materialId && matToPo.has(b.materialId)) {
           registerLot(matToPo.get(b.materialId), '1', lot);
         }
       }
     }
-  } catch (_) {}
+  } catch (_) { }
 
   // 3. Cross-reference internal MySQL zip & doori tables
   try {
     const [zipRows] = await pool.query("SELECT po_number, Lot_Number FROM zip WHERE po_number IS NOT NULL AND po_number != '' AND Lot_Number IS NOT NULL AND Lot_Number != ''");
     zipRows.forEach(z => registerLot(z.po_number, '1', z.Lot_Number));
-  } catch (_) {}
+  } catch (_) { }
 
   try {
     const [dooriRows] = await pool.query("SELECT po_number, Lot_Number FROM doori WHERE po_number IS NOT NULL AND po_number != '' AND Lot_Number IS NOT NULL AND Lot_Number != ''");
     dooriRows.forEach(d => registerLot(d.po_number, '1', d.Lot_Number));
-  } catch (_) {}
+  } catch (_) { }
 
   // 4. Cutting header fabric PO mentions (e.g. "K.C PO NO 4058")
   try {
@@ -178,7 +178,7 @@ export async function syncOldPurchaseOrdersFromGoogleSheet(options = {}) {
       const m = (c.Fabric || '').match(/PO\s*(?:NO\.?)?\s*(\d+)/i);
       if (m && c.Lot_Number) registerLot('PO-' + m[1], '1', String(c.Lot_Number).trim());
     });
-  } catch (_) {}
+  } catch (_) { }
 
   // 5. Gather known lot numbers from cutting_header and designs for text extraction
   const knownLots = new Set();
@@ -190,7 +190,7 @@ export async function syncOldPurchaseOrdersFromGoogleSheet(options = {}) {
       if (d.id) knownLots.add(String(d.id).trim());
       if (d.name) knownLots.add(String(d.name).trim());
     });
-  } catch (_) {}
+  } catch (_) { }
 
   // 6. Parse items and group by PO #
   const itemsHeaders = (itemsRows[0] || []).map(h => String(h || "").trim());
@@ -487,6 +487,7 @@ export async function getOldPurchaseOrders(filter = {}) {
 
   return {
     records: parsedRows,
+    totalCount: statsRows[0]?.totalCount || 0,
     stats: {
       total: statsRows[0]?.totalCount || 0,
       spend: statsRows[0]?.totalSpend || 0,

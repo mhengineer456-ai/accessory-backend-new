@@ -703,6 +703,49 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
     INDEX idx_old_doori_updated (updated_at)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
 
+  // Old Zip (Historical Zip PO Archive synced from Google Sheets zip_google_sheet)
+  await pool.execute(`CREATE TABLE IF NOT EXISTS old_zip (
+    id INT PRIMARY KEY AUTO_INCREMENT,
+    record_key VARCHAR(255) NOT NULL UNIQUE,
+    Timestamp VARCHAR(100) DEFAULT '',
+    Lot_Number VARCHAR(100) DEFAULT '',
+    Garment_Type VARCHAR(255) DEFAULT '',
+    Style VARCHAR(255) DEFAULT '',
+    Fabric VARCHAR(255) DEFAULT '',
+    Total_Pieces INT DEFAULT 0,
+    Issue_Date VARCHAR(100) DEFAULT '',
+    Supervisor VARCHAR(255) DEFAULT '',
+    Zip_Selections LONGTEXT,
+    Selected_Placements LONGTEXT,
+    Placement_Quantities LONGTEXT,
+    Placement_Zip_Types LONGTEXT,
+    Total_Cost VARCHAR(100) DEFAULT '',
+    Color_Breakdown LONGTEXT,
+    Zip_Requirements LONGTEXT,
+    PDF_Generated_Date VARCHAR(100) DEFAULT '',
+    Gate_Entry_Person VARCHAR(255) DEFAULT '',
+    Gate_Entry_Date VARCHAR(100) DEFAULT '',
+    Material_Received_By VARCHAR(255) DEFAULT '',
+    Material_Received_Date VARCHAR(100) DEFAULT '',
+    Supplier_Name VARCHAR(255) DEFAULT '',
+    Material_Entry_Date VARCHAR(100) DEFAULT '',
+    Approval_ID VARCHAR(100) DEFAULT '',
+    Approval_Status VARCHAR(100) DEFAULT '',
+    Approval_Request_Date VARCHAR(100) DEFAULT '',
+    Approval_Decision_Date VARCHAR(100) DEFAULT '',
+    Approved_By VARCHAR(255) DEFAULT '',
+    Approver_Comments TEXT DEFAULT NULL,
+    Approval_Link TEXT DEFAULT NULL,
+    sheet_updated_at VARCHAR(100) DEFAULT '',
+    row_hash VARCHAR(64) NOT NULL,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    synced_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_old_zip_lot (Lot_Number),
+    INDEX idx_old_zip_sup (Supervisor(191)),
+    INDEX idx_old_zip_date (Issue_Date),
+    INDEX idx_old_zip_updated (updated_at)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+
   // Weight Capture Table
   await pool.execute(`CREATE TABLE IF NOT EXISTS weight_capture (
     id              INT AUTO_INCREMENT PRIMARY KEY,

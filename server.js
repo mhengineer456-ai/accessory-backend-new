@@ -141,6 +141,11 @@ import {
   getOldDooriOrders
 } from './sync_old_dori.js';
 import {
+  ensureOldZipTable,
+  syncOldZipFromGoogleSheet,
+  getOldZipOrders
+} from './sync_old_zip.js';
+import {
   initConeTables,
   getConeMaterialsSql,
   createConeMaterialSql,
@@ -3539,6 +3544,29 @@ app.post('/api/old-doori/sync', async (req, res) => {
   }
 });
 
+// ── Old Zip (Google Sheet -> MySQL old_zip -> Frontend Fast Fetch) ──────────
+app.get('/api/old-zip', async (req, res) => {
+  try {
+    const { search, limit, offset } = req.query;
+    const data = await getOldZipOrders({ search, limit, offset });
+    res.status(200).json(data);
+  } catch (err) {
+    console.error('API GET /api/old-zip error:', err.message);
+    res.status(500).json({ error: 'Failed to retrieve old Zip records.' });
+  }
+});
+
+app.post('/api/old-zip/sync', async (req, res) => {
+  try {
+    const { sheetUrl } = req.body || {};
+    const result = await syncOldZipFromGoogleSheet({ sheetUrl });
+    res.status(200).json(result);
+  } catch (err) {
+    console.error('API POST /api/old-zip/sync error:', err.message);
+    res.status(500).json({ error: err.message || 'Failed to sync old Zip records from Google Sheet.' });
+  }
+});
+
 // POST create new purchase order
 app.post('/api/pos', async (req, res) => {
   try {
@@ -4306,6 +4334,159 @@ app.get('/api/scans', async (req, res) => {
   } catch (err) {
     console.error('API GET /api/scans error:', err.message);
     res.status(500).json({ error: 'Failed to retrieve scanned logs.' });
+  }
+});
+
+// GET records for Settings -> Manual Scan / Close PO
+app.get('/api/manual-close-scan/list', async (req, res) => {
+  try {
+    const type = String(req.query.type || 'zip').toLowerCase();
+    if (type === 'zip') {
+      const [rows] = await pool.execute(
+        `SELECT id, Lot_Number, po_number, Style, Garment_Type, Supervisor, Supplier_Name,
+                Gate_Entry_Person, Gate_Entry_Date, Material_Received_By, Material_Received_Date,
+                Supplier_Entry_Person, Material_Entry_Date, Issue_Date, Total_Pieces
+         FROM zip ORDER BY id DESC LIMIT 400`
+      );
+      return res.json({ success: true, records: rows });
+    }
+    if (type === 'dori') {
+      const [rows] = await pool.execute(
+        `SELECT id, Lot_Number, po_number, Style, Garment_Type, Supervisor, Supplier_Name,
+                Gate_Entry_Person, Gate_Entry_Date, Material_Received_By, Material_Received_Date,
+                Supplier_Entry_Person, Material_Entry_Date, Issue_Date, Total_Pieces
+         FROM doori ORDER BY id DESC LIMIT 400`
+      );
+      return res.json({ success: true, records: rows });
+    }
+    if (type === 'po') {
+      const [rows] = await pool.execute(
+        `SELECT id, poNumber, vendorName, designName, designCategory, total, date, deliveryDate, status, supervisorName
+         FROM purchase_orders ORDER BY date DESC LIMIT 400`
+      );
+      return res.json({ success: true, records: rows });
+    }
+    if (type === 'rgp') {
+      const [rows] = await pool.execute(
+        `SELECT id, rgpNo, vendor, rgpType, department, status, date, expectedReturnDate, preparedBy
+         FROM rgp ORDER BY id DESC LIMIT 400`
+      );
+      return res.json({ success: true, records: rows });
+    }
+    return res.status(400).json({ error: 'Invalid type. Use zip, dori, po, or rgp.' });
+  } catch (err) {
+    console.error('API GET /api/manual-close-scan/list error:', err.message);
+    res.status(500).json({ error: 'Failed to load records for manual scan.' });
+  }
+});
+
+// POST manual scan / close PO when physical QR scan was missed
+app.post('/api/manual-close-scan', async (req, res) => {
+  try {
+    const { docType, recordId, lotOrPoNo, personName, supplierName = '', scanStage = 'all' } = req.body;
+    const cleanPerson = String(personName || '').trim();
+    const cleanRef = String(lotOrPoNo || '').trim();
+    if (!docType || !cleanPerson || (!recordId && !cleanRef)) {
+      return res.status(400).json({ error: 'Document type, reference, and person name are required.' });
+    }
+
+    const now = new Date().toISOString().replace('T', ' ').substring(0, 19);
+    const type = String(docType).toLowerCase();
+
+    if (type === 'zip' || type === 'dori') {
+      const table = type === 'zip' ? 'zip' : 'doori';
+      const stages = scanStage === 'all'
+        ? ['gate_entry', 'material_in', 'supplier_entry']
+        : [scanStage];
+
+      for (const st of stages) {
+        if (st === 'gate_entry') {
+          if (recordId) {
+            await pool.execute(
+              `UPDATE ${table} SET Gate_Entry_Person = ?, Gate_Entry_Date = ? WHERE id = ?`,
+              [cleanPerson, now, recordId]
+            );
+          } else {
+            await pool.execute(
+              `UPDATE ${table} SET Gate_Entry_Person = ?, Gate_Entry_Date = ? WHERE LOWER(Lot_Number) = LOWER(?)`,
+              [cleanPerson, now, cleanRef]
+            );
+          }
+        } else if (st === 'material_in') {
+          if (recordId) {
+            await pool.execute(
+              `UPDATE ${table} SET Material_Received_By = ?, Material_Received_Date = ? WHERE id = ?`,
+              [cleanPerson, now, recordId]
+            );
+          } else {
+            await pool.execute(
+              `UPDATE ${table} SET Material_Received_By = ?, Material_Received_Date = ? WHERE LOWER(Lot_Number) = LOWER(?)`,
+              [cleanPerson, now, cleanRef]
+            );
+          }
+        } else if (st === 'supplier_entry') {
+          if (recordId) {
+            await pool.execute(
+              `UPDATE ${table} SET Supplier_Name = COALESCE(NULLIF(?, ''), Supplier_Name), Supplier_Entry_Person = ?, Material_Entry_Date = ? WHERE id = ?`,
+              [supplierName, cleanPerson, now, recordId]
+            );
+          } else {
+            await pool.execute(
+              `UPDATE ${table} SET Supplier_Name = COALESCE(NULLIF(?, ''), Supplier_Name), Supplier_Entry_Person = ?, Material_Entry_Date = ? WHERE LOWER(Lot_Number) = LOWER(?)`,
+              [supplierName, cleanPerson, now, cleanRef]
+            );
+          }
+        }
+
+        await pool.execute(
+          `INSERT INTO scans (lot_number, scan_type, person_name, material_name, quantity, supplier_name)
+           VALUES (?, ?, ?, ?, 0, ?)`,
+          [cleanRef, st, cleanPerson, `${type.toUpperCase()} Manual Close`, supplierName || 'Manual Settings']
+        ).catch(() => {});
+      }
+
+      return res.json({ success: true, message: `${type.toUpperCase()} scan updated by ${cleanPerson}.` });
+    }
+
+    if (type === 'po') {
+      const nextStatus = scanStage && scanStage !== 'all' ? scanStage : 'Received';
+      if (recordId) {
+        await pool.execute(`UPDATE purchase_orders SET status = ? WHERE id = ?`, [nextStatus, recordId]);
+      } else {
+        await pool.execute(`UPDATE purchase_orders SET status = ? WHERE LOWER(poNumber) = LOWER(?)`, [nextStatus, cleanRef]);
+      }
+      await pool.execute(
+        `INSERT INTO scans (lot_number, scan_type, person_name, material_name, quantity, supplier_name)
+         VALUES (?, ?, ?, ?, 0, ?)`,
+        [cleanRef, `po_${nextStatus.toLowerCase().replace(/\s+/g, '_')}`, cleanPerson, 'Generate PO Manual Close', supplierName || 'Manual Settings']
+      ).catch(() => {});
+
+      return res.json({ success: true, message: `PO ${cleanRef} marked as ${nextStatus} by ${cleanPerson}.` });
+    }
+
+    if (type === 'rgp') {
+      const isReturn = scanStage === 'rgp_return' || scanStage === 'all' || scanStage === 'Returned';
+      const nextStatus = isReturn ? 'Returned' : 'Dispatched';
+      const scanType = isReturn ? 'rgp_return' : 'rgp_entry';
+
+      if (recordId) {
+        await pool.execute(`UPDATE rgp SET status = ? WHERE id = ?`, [nextStatus, recordId]);
+      } else {
+        await pool.execute(`UPDATE rgp SET status = ? WHERE LOWER(rgpNo) = LOWER(?)`, [nextStatus, cleanRef]);
+      }
+      await pool.execute(
+        `INSERT INTO scans (lot_number, scan_type, person_name, material_name, quantity, supplier_name)
+         VALUES (?, ?, ?, ?, 0, ?)`,
+        [cleanRef, scanType, cleanPerson, 'RGP Manual Close', supplierName || 'Manual Settings']
+      ).catch(() => {});
+
+      return res.json({ success: true, message: `RGP ${cleanRef} marked as ${nextStatus} by ${cleanPerson}.` });
+    }
+
+    return res.status(400).json({ error: 'Unsupported document type.' });
+  } catch (err) {
+    console.error('API POST /api/manual-close-scan error:', err.message);
+    res.status(500).json({ error: 'Failed to update manual scan.' });
   }
 });
 
@@ -5629,6 +5810,17 @@ const server = app.listen(PORT, HOST, () => {
   setInterval(() => {
     console.log('[Old Dori Sync Worker] Periodic 30-minute sync: checking Google Sheet for updated_at changes...');
     syncOldDoriFromGoogleSheet().catch(err => console.warn('[Old Dori Sync Worker] Periodic sync warning:', err.message));
+  }, 30 * 60 * 1000);
+
+  // Background Auto-Sync Old Zip from Google Sheets (zip_google_sheet) to MySQL old_zip
+  setTimeout(() => {
+    console.log('[Old Zip Sync Worker] Initiating startup Old Zip synchronization to MySQL old_zip...');
+    syncOldZipFromGoogleSheet().catch(err => console.warn('[Old Zip Sync Worker] Startup sync warning:', err.message));
+  }, 18000);
+
+  setInterval(() => {
+    console.log('[Old Zip Sync Worker] Periodic 30-minute sync: checking Google Sheet for updated_at changes...');
+    syncOldZipFromGoogleSheet().catch(err => console.warn('[Old Zip Sync Worker] Periodic sync warning:', err.message));
   }, 30 * 60 * 1000);
 });
 
