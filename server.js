@@ -34,6 +34,7 @@ import {
   createPO,
   updatePOStatus,
   updatePOSignatures,
+  updatePOScans,
   getPOByNumberOrId,
   getAllVendors,
   createVendor,
@@ -391,20 +392,35 @@ setInterval(() => {
   }
 }, 300000).unref();
 
-// Initialize Database
-try {
-  await initDb();
-  await initConeTables();
-  console.log('Database and Cone Module initialized successfully.');
-} catch (err) {
-  console.error('Database initialization failed:', err.message);
-  process.exit(1);
-}
+// Initialize Database in the background so app.listen() binds immediately without ERR_CONNECTION_REFUSED
+let dbInitialized = false;
+let dbInitError = null;
+const dbReadyPromise = (async () => {
+  try {
+    await initDb();
+    await initConeTables();
+    dbInitialized = true;
+    console.log('Database and Cone Module initialized successfully.');
+  } catch (err) {
+    dbInitError = err;
+    console.error('Database initialization failed:', err.message);
+  }
+})();
 
 // ── Lightweight Health & Deep Metrics Endpoints ──────────────────────────────
 app.get('/api/ping', (req, res) => res.status(200).send('pong'));
 
 app.get('/api/health', async (req, res) => {
+  if (!dbInitialized) {
+    if (dbInitError) {
+      return res.status(503).json({ status: 'DOWN', error: dbInitError.message });
+    }
+    return res.status(200).json({
+      status: 'STARTING',
+      uptimeSeconds: Math.floor(process.uptime()),
+      db: 'initializing'
+    });
+  }
   try {
     await pool.query('SELECT 1');
     res.status(200).json({
@@ -418,6 +434,20 @@ app.get('/api/health', async (req, res) => {
       error: err.message
     });
   }
+});
+
+// Ensure all other /api routes wait cleanly for DB initialization to finish
+app.use('/api', async (req, res, next) => {
+  if (req.path === '/ping' || req.path === '/health' || req.path === '/metrics') {
+    return next();
+  }
+  if (!dbInitialized) {
+    await dbReadyPromise;
+    if (dbInitError) {
+      return res.status(503).json({ error: 'Database initialization failed: ' + dbInitError.message });
+    }
+  }
+  next();
 });
 
 // APM System Metrics
@@ -1768,6 +1798,7 @@ export async function syncGoogleSheetsToDb(force = false) {
 app.get('/api/lot/:lotNo', async (req, res) => {
   try {
     const lotNo = req.params.lotNo.trim();
+    const forceFresh = req.query.refresh === 'true' || req.query.fresh === 'true';
     if (!lotNo) {
       return res.status(400).json({ error: 'Lot number parameter is required.' });
     }
@@ -1794,9 +1825,9 @@ app.get('/api/lot/:lotNo', async (req, res) => {
       return '';
     };
 
-    // Step 1: Fetch from MAIN Google Sheet CSV (Primary source for Below of Material / Garment Design)
+    // Step 1: Fetch from MAIN Google Sheet CSV (use cache unless refresh=true)
     try {
-      const csvText = await getMainLotsCSV(true);
+      const csvText = await getMainLotsCSV(forceFresh);
       if (csvText) {
         const rows = parseCSV(csvText);
         const target = lotNo.toLowerCase().trim();
@@ -1812,10 +1843,10 @@ app.get('/api/lot/:lotNo', async (req, res) => {
       console.warn(`[Lot Fetch] Main Google Sheet CSV error for ${lotNo}:`, csvErr.message);
     }
 
-    // Step 1.5: If not found in Main Sheet, check Dedicated Cutting Google Sheet as secondary live fallback
+    // Step 1.5: If not found in Main Sheet, check Dedicated Cutting Google Sheet as secondary fallback
     if (!matchedRow) {
       try {
-        const cuttingCsvText = await getCuttingLotsCSV(true);
+        const cuttingCsvText = await getCuttingLotsCSV(forceFresh);
         if (cuttingCsvText) {
           const cuttingRows = parseCSV(cuttingCsvText);
           const target = lotNo.toLowerCase().trim();
@@ -1999,6 +2030,7 @@ app.get('/api/lot/:lotNo', async (req, res) => {
         remarks: getCol(matchedRow, 'Remarks'),
         directStitching: getCol(matchedRow, 'Direct Stitching'),
         submittedBy: getCol(matchedRow, 'Submitted By', 'Supervisor', 'FABRIC_SUPERVISOR'),
+        supervisor: getCol(matchedRow, 'Supervisor', 'Submitted By', 'FABRIC_SUPERVISOR'),
         imageUrl: rowImg,
         priority: getCol(matchedRow, 'Priority') || 'Normal',
         status: getCol(matchedRow, 'Status'),
@@ -2048,6 +2080,7 @@ app.get('/api/lot/:lotNo', async (req, res) => {
         remarks: '',
         directStitching: cut.Direct_Stitching || '',
         submittedBy: cut.Supervisor || '',
+        supervisor: cut.Supervisor || '',
         imageUrl: cut.Image_Url || '',
         priority: cut.Priority || 'Normal',
         status: cut.Completed_Status || cut.WIP_Status || ''
@@ -3603,6 +3636,19 @@ app.put('/api/pos/:id/signatures', async (req, res) => {
   }
 });
 
+// PUT update PO scanning details (gate_scanned, material_scanned, store_scanned)
+app.put('/api/pos/:id/scans', async (req, res) => {
+  try {
+    const result = await updatePOScans(req.params.id, req.body || {});
+    res.status(200).json(result);
+  } catch (err) {
+    console.error('API PUT /api/pos/:id/scans error:', err.message);
+    res.status(err.message === 'Purchase order not found' ? 404 : 500).json({
+      error: err.message || 'Failed to update PO scanning details.'
+    });
+  }
+});
+
 // GET distinct supervisor names for PO auto-complete
 app.get('/api/supervisors', async (req, res) => {
   try {
@@ -4214,6 +4260,9 @@ app.get('/api/cutting/:lotNo', async (req, res) => {
               if (!result.header.Party_Name && (cMatch['PARTY NAME'] || cMatch['Party Name'])) {
                 result.header.Party_Name = String(cMatch['PARTY NAME'] || cMatch['Party Name']).trim();
               }
+              if (!result.header.Supervisor && (cMatch['Supervisor'] || cMatch['Submitted By'] || cMatch['FABRIC_SUPERVISOR'])) {
+                result.header.Supervisor = String(cMatch['Supervisor'] || cMatch['Submitted By'] || cMatch['FABRIC_SUPERVISOR']).trim();
+              }
             }
           }
         } catch (cEnrichErr) {
@@ -4248,6 +4297,7 @@ app.get('/api/cutting/:lotNo', async (req, res) => {
       result.garmentType = result.header.Garment_Type || '';
       result.brand = result.header.Brand || '';
       result.partyName = result.header.Party_Name || '';
+      result.supervisor = result.header.Supervisor || '';
       result.cuttingQty = result.cuttingQty || result.header.Cutting_Qty || 0;
       result.updatedAt = result.updatedAt || result.header.updated_at || result.header.Saved_At || (fs.existsSync(CUTTING_MATRIX_CSV_CACHE_PATH) ? fs.statSync(CUTTING_MATRIX_CSV_CACHE_PATH).mtime.toISOString() : new Date().toISOString());
       result.source = result.source || (result.rows && result.rows.length > 0 ? 'Cutting Matrix Sheet' : 'Cutting DB');
@@ -4281,6 +4331,7 @@ app.get('/api/cutting/:lotNo', async (req, res) => {
               garmentType: String(cMatch['Garment Type'] || cMatch['Garment_Type'] || '').trim(),
               brand: String(cMatch['BRAND'] || cMatch['Brand'] || '').trim(),
               partyName: String(cMatch['PARTY NAME'] || cMatch['Party Name'] || '').trim(),
+              supervisor: String(cMatch['Supervisor'] || cMatch['Submitted By'] || cMatch['FABRIC_SUPERVISOR'] || '').trim(),
               cuttingQty: qty,
               updatedAt: cMatch['Saved At'] || cMatch['Saved_At'] || cMatch['Date of Issue'] || cMatch['Date'] || mTime,
               rows: [],
@@ -4307,7 +4358,8 @@ app.get('/api/cutting/:lotNo', async (req, res) => {
 app.post('/api/scans', async (req, res) => {
   try {
     const { lot_number, scan_type, person_name, material_name, quantity, supplier_name, rgp_payload } = req.body;
-    if (!person_name || !material_name || !supplier_name || (scan_type !== 'gate_entry' && !quantity)) {
+    const qtyOptional = scan_type === 'gate_entry' || scan_type === 'store_scan' || scan_type === 'store_entry';
+    if (!person_name || !material_name || !supplier_name || (!qtyOptional && !quantity)) {
       return res.status(400).json({ error: 'Person, material, quantity, and supplier are required.' });
     }
     await createScanEntry({
@@ -4361,7 +4413,8 @@ app.get('/api/manual-close-scan/list', async (req, res) => {
     }
     if (type === 'po') {
       const [rows] = await pool.execute(
-        `SELECT id, poNumber, vendorName, designName, designCategory, total, date, deliveryDate, status, supervisorName
+        `SELECT id, poNumber, vendorName, designName, designCategory, total, date, deliveryDate, status, supervisorName,
+                gate_scanned, gate_scanned_at, material_scanned, material_scanned_at, store_scanned, store_scanned_at
          FROM purchase_orders ORDER BY date DESC LIMIT 400`
       );
       return res.json({ success: true, records: rows });
@@ -4408,8 +4461,8 @@ app.post('/api/manual-close-scan', async (req, res) => {
             );
           } else {
             await pool.execute(
-              `UPDATE ${table} SET Gate_Entry_Person = ?, Gate_Entry_Date = ? WHERE LOWER(Lot_Number) = LOWER(?)`,
-              [cleanPerson, now, cleanRef]
+              `UPDATE ${table} SET Gate_Entry_Person = ?, Gate_Entry_Date = ? WHERE LOWER(TRIM(po_number)) = LOWER(TRIM(?)) OR LOWER(TRIM(Lot_Number)) = LOWER(TRIM(?))`,
+              [cleanPerson, now, cleanRef, cleanRef]
             );
           }
         } else if (st === 'material_in') {
@@ -4420,8 +4473,8 @@ app.post('/api/manual-close-scan', async (req, res) => {
             );
           } else {
             await pool.execute(
-              `UPDATE ${table} SET Material_Received_By = ?, Material_Received_Date = ? WHERE LOWER(Lot_Number) = LOWER(?)`,
-              [cleanPerson, now, cleanRef]
+              `UPDATE ${table} SET Material_Received_By = ?, Material_Received_Date = ? WHERE LOWER(TRIM(po_number)) = LOWER(TRIM(?)) OR LOWER(TRIM(Lot_Number)) = LOWER(TRIM(?))`,
+              [cleanPerson, now, cleanRef, cleanRef]
             );
           }
         } else if (st === 'supplier_entry') {
@@ -4432,8 +4485,8 @@ app.post('/api/manual-close-scan', async (req, res) => {
             );
           } else {
             await pool.execute(
-              `UPDATE ${table} SET Supplier_Name = COALESCE(NULLIF(?, ''), Supplier_Name), Supplier_Entry_Person = ?, Material_Entry_Date = ? WHERE LOWER(Lot_Number) = LOWER(?)`,
-              [supplierName, cleanPerson, now, cleanRef]
+              `UPDATE ${table} SET Supplier_Name = COALESCE(NULLIF(?, ''), Supplier_Name), Supplier_Entry_Person = ?, Material_Entry_Date = ? WHERE LOWER(TRIM(po_number)) = LOWER(TRIM(?)) OR LOWER(TRIM(Lot_Number)) = LOWER(TRIM(?))`,
+              [supplierName, cleanPerson, now, cleanRef, cleanRef]
             );
           }
         }
@@ -4449,16 +4502,76 @@ app.post('/api/manual-close-scan', async (req, res) => {
     }
 
     if (type === 'po') {
-      const nextStatus = scanStage && scanStage !== 'all' ? scanStage : 'Received';
-      if (recordId) {
-        await pool.execute(`UPDATE purchase_orders SET status = ? WHERE id = ?`, [nextStatus, recordId]);
-      } else {
-        await pool.execute(`UPDATE purchase_orders SET status = ? WHERE LOWER(poNumber) = LOWER(?)`, [nextStatus, cleanRef]);
+      const targetStage = String(scanStage || 'all').trim();
+      const lowerStage = targetStage.toLowerCase();
+      const whereSql = recordId ? 'WHERE id = ?' : 'WHERE LOWER(poNumber) = LOWER(?)';
+      const whereArg = recordId || cleanRef;
+
+      if (lowerStage === 'all') {
+        await pool.execute(
+          `UPDATE purchase_orders
+           SET gate_scanned = ?, gate_scanned_at = ?,
+               material_scanned = ?, material_scanned_at = ?,
+               store_scanned = ?, store_scanned_at = ?,
+               status = 'Completed'
+           ${whereSql}`,
+          [cleanPerson, now, cleanPerson, now, cleanPerson, now, whereArg]
+        );
+        for (const st of ['gate_entry', 'material_in', 'store_scan']) {
+          await pool.execute(
+            `INSERT INTO scans (lot_number, scan_type, person_name, material_name, quantity, supplier_name)
+             VALUES (?, ?, ?, 'Generate PO Manual Close', 0, ?)`,
+            [cleanRef, st, cleanPerson, supplierName || 'Manual Settings']
+          ).catch(() => { });
+        }
+        return res.json({ success: true, message: `PO ${cleanRef} all scans marked complete by ${cleanPerson}.` });
       }
+
+      if (lowerStage === 'gate_scanned' || lowerStage === 'gate in' || lowerStage === 'gate_entry') {
+        await pool.execute(
+          `UPDATE purchase_orders SET gate_scanned = ?, gate_scanned_at = ? ${whereSql}`,
+          [cleanPerson, now, whereArg]
+        );
+        await pool.execute(
+          `INSERT INTO scans (lot_number, scan_type, person_name, material_name, quantity, supplier_name)
+           VALUES (?, 'gate_entry', ?, 'Generate PO Manual Close', 0, ?)`,
+          [cleanRef, cleanPerson, supplierName || 'Manual Settings']
+        ).catch(() => { });
+        return res.json({ success: true, message: `PO ${cleanRef} Gate Scanned updated by ${cleanPerson}.` });
+      }
+
+      if (lowerStage === 'material_scanned' || lowerStage === 'material received' || lowerStage === 'received' || lowerStage === 'material_in') {
+        await pool.execute(
+          `UPDATE purchase_orders SET material_scanned = ?, material_scanned_at = ? ${whereSql}`,
+          [cleanPerson, now, whereArg]
+        );
+        await pool.execute(
+          `INSERT INTO scans (lot_number, scan_type, person_name, material_name, quantity, supplier_name)
+           VALUES (?, 'material_in', ?, 'Generate PO Manual Close', 0, ?)`,
+          [cleanRef, cleanPerson, supplierName || 'Manual Settings']
+        ).catch(() => { });
+        return res.json({ success: true, message: `PO ${cleanRef} Material Scanned updated by ${cleanPerson}.` });
+      }
+
+      if (lowerStage === 'store_scanned' || lowerStage === 'store scanner' || lowerStage === 'store_scan') {
+        await pool.execute(
+          `UPDATE purchase_orders SET store_scanned = ?, store_scanned_at = ? ${whereSql}`,
+          [cleanPerson, now, whereArg]
+        );
+        await pool.execute(
+          `INSERT INTO scans (lot_number, scan_type, person_name, material_name, quantity, supplier_name)
+           VALUES (?, 'store_scan', ?, 'Generate PO Manual Close', 0, ?)`,
+          [cleanRef, cleanPerson, supplierName || 'Manual Settings']
+        ).catch(() => { });
+        return res.json({ success: true, message: `PO ${cleanRef} Store Scanned updated by ${cleanPerson}.` });
+      }
+
+      const nextStatus = targetStage || 'Received';
+      await pool.execute(`UPDATE purchase_orders SET status = ? ${whereSql}`, [nextStatus, whereArg]);
       await pool.execute(
         `INSERT INTO scans (lot_number, scan_type, person_name, material_name, quantity, supplier_name)
-         VALUES (?, ?, ?, ?, 0, ?)`,
-        [cleanRef, `po_${nextStatus.toLowerCase().replace(/\s+/g, '_')}`, cleanPerson, 'Generate PO Manual Close', supplierName || 'Manual Settings']
+         VALUES (?, ?, ?, 'Generate PO Manual Close', 0, ?)`,
+        [cleanRef, `po_${nextStatus.toLowerCase().replace(/\s+/g, '_')}`, cleanPerson, supplierName || 'Manual Settings']
       ).catch(() => { });
 
       return res.json({ success: true, message: `PO ${cleanRef} marked as ${nextStatus} by ${cleanPerson}.` });
@@ -4572,6 +4685,8 @@ app.get('/api/public/lot/:lotNo', async (req, res) => {
       }
       return {
         id: zip.po_number || zip.Lot_Number,
+        poNumber: zip.po_number || '',
+        lotNumber: zip.Lot_Number || '',
         name: `Zip PO - ${zip.Style || zip.Garment_Type || 'Zip'}`,
         bom: zipMaterials,
         brand: zip.Supplier_Name || zip.Brand || 'Zip Supplier',
@@ -4610,6 +4725,8 @@ app.get('/api/public/lot/:lotNo', async (req, res) => {
       }
       return {
         id: dori.po_number || dori.Lot_Number,
+        poNumber: dori.po_number || '',
+        lotNumber: dori.Lot_Number || '',
         name: `Dori PO - ${dori.Style || dori.Garment_Type || 'Dori'}`,
         bom: doriMaterials,
         brand: dori.Supplier_Name || 'Dori Supplier',
@@ -4724,6 +4841,8 @@ app.get('/api/public/lot/:lotNo', async (req, res) => {
       }
       return res.status(200).json({
         id: dori.po_number || dori.Lot_Number,
+        poNumber: dori.po_number || '',
+        lotNumber: dori.Lot_Number || '',
         name: `Dori PO - ${dori.Style || dori.Garment_Type || 'Dori'}`,
         bom: doriMaterials,
         brand: dori.Supplier_Name || 'Dori Supplier',
@@ -4762,6 +4881,8 @@ app.get('/api/public/lot/:lotNo', async (req, res) => {
       }
       return res.status(200).json({
         id: zip.po_number || zip.Lot_Number,
+        poNumber: zip.po_number || '',
+        lotNumber: zip.Lot_Number || '',
         name: `Zip PO - ${zip.Style || zip.Garment_Type || 'Zip'}`,
         bom: zipMaterials,
         brand: zip.Supplier_Name || zip.Brand || 'Zip Supplier',
@@ -5584,7 +5705,7 @@ app.get('/api/transactions/all-combined', async (req, res) => {
       getAllPOs().catch(() => []),
       getAllRgps().catch(() => []),
       getAllDooriOrders().catch(() => []),
-      getAllCuttingHeaders().catch(() => []),
+      getAllZipOrders().catch(() => []),
       pool.execute('SELECT * FROM scans ORDER BY id DESC').then(r => r[0]).catch(() => []),
       getAllCancellationsInDb().catch(() => [])
     ]);

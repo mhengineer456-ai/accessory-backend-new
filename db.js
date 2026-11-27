@@ -406,20 +406,26 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
 
   // Purchase Orders
   await pool.execute(`CREATE TABLE IF NOT EXISTS purchase_orders (
-    id              VARCHAR(100) PRIMARY KEY,
-    poNumber        VARCHAR(100),
-    vendorName      VARCHAR(255),
-    designName      VARCHAR(255),
-    designCategory  VARCHAR(100),
-    items           TEXT,
-    subtotal        DOUBLE DEFAULT 0,
-    taxRate         DOUBLE DEFAULT 18,
-    tax             DOUBLE DEFAULT 0,
-    total           DOUBLE DEFAULT 0,
-    date            VARCHAR(100),
-    deliveryDate    VARCHAR(100),
-    status          VARCHAR(100),
-    supervisorName  VARCHAR(255) DEFAULT ''
+    id                  VARCHAR(100) PRIMARY KEY,
+    poNumber            VARCHAR(100),
+    vendorName          VARCHAR(255),
+    designName          VARCHAR(255),
+    designCategory      VARCHAR(100),
+    items               TEXT,
+    subtotal            DOUBLE DEFAULT 0,
+    taxRate             DOUBLE DEFAULT 18,
+    tax                 DOUBLE DEFAULT 0,
+    total               DOUBLE DEFAULT 0,
+    date                VARCHAR(100),
+    deliveryDate        VARCHAR(100),
+    status              VARCHAR(100),
+    supervisorName      VARCHAR(255) DEFAULT '',
+    gate_scanned        VARCHAR(255) DEFAULT '',
+    gate_scanned_at     VARCHAR(100) DEFAULT '',
+    material_scanned    VARCHAR(255) DEFAULT '',
+    material_scanned_at VARCHAR(100) DEFAULT '',
+    store_scanned       VARCHAR(255) DEFAULT '',
+    store_scanned_at    VARCHAR(100) DEFAULT ''
   )`);
   try {
     await pool.execute(`CREATE UNIQUE INDEX idx_po_number ON purchase_orders (poNumber)`);
@@ -627,6 +633,7 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
     vehicleNo            VARCHAR(100) DEFAULT '',
     preparedBy           VARCHAR(255) DEFAULT '',
     authorizedBy         VARCHAR(255) DEFAULT '',
+    supervisor           VARCHAR(255) DEFAULT '',
     remarks              TEXT,
     entries              LONGTEXT,
     status               VARCHAR(50) DEFAULT 'Dispatched',
@@ -634,6 +641,7 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
   )`);
   try { await pool.execute(`ALTER TABLE rgp ADD COLUMN entries LONGTEXT`); } catch (_) { }
   try { await pool.execute(`ALTER TABLE rgp ADD COLUMN status VARCHAR(50) DEFAULT 'Dispatched'`); } catch (_) { }
+  try { await pool.execute(`ALTER TABLE rgp ADD COLUMN supervisor VARCHAR(255) DEFAULT ''`); } catch (_) { }
 
   // Old RGP (Historical Returnable Gate Pass Archive synced from Google Sheets)
   await pool.execute(`CREATE TABLE IF NOT EXISTS old_rgp (
@@ -1022,6 +1030,12 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
   try { await pool.execute(`ALTER TABLE purchase_orders ADD COLUMN remarks TEXT`); } catch (_) { }
   try { await pool.execute(`ALTER TABLE purchase_orders ADD COLUMN supervisorName VARCHAR(255) DEFAULT ''`); } catch (_) { }
   try { await pool.execute(`ALTER TABLE purchase_orders ADD COLUMN supervisor_name VARCHAR(255) DEFAULT ''`); } catch (_) { }
+  try { await pool.execute(`ALTER TABLE purchase_orders ADD COLUMN gate_scanned VARCHAR(255) DEFAULT ''`); } catch (_) { }
+  try { await pool.execute(`ALTER TABLE purchase_orders ADD COLUMN gate_scanned_at VARCHAR(100) DEFAULT ''`); } catch (_) { }
+  try { await pool.execute(`ALTER TABLE purchase_orders ADD COLUMN material_scanned VARCHAR(255) DEFAULT ''`); } catch (_) { }
+  try { await pool.execute(`ALTER TABLE purchase_orders ADD COLUMN material_scanned_at VARCHAR(100) DEFAULT ''`); } catch (_) { }
+  try { await pool.execute(`ALTER TABLE purchase_orders ADD COLUMN store_scanned VARCHAR(255) DEFAULT ''`); } catch (_) { }
+  try { await pool.execute(`ALTER TABLE purchase_orders ADD COLUMN store_scanned_at VARCHAR(100) DEFAULT ''`); } catch (_) { }
   try { await pool.execute(`ALTER TABLE rgp ADD COLUMN cancellation_reason VARCHAR(255) DEFAULT ''`); } catch (_) { }
   try { await pool.execute(`ALTER TABLE rgp ADD COLUMN cancelled_by VARCHAR(255) DEFAULT ''`); } catch (_) { }
   try { await pool.execute(`ALTER TABLE rgp ADD COLUMN cancelled_at DATETIME NULL`); } catch (_) { }
@@ -2237,7 +2251,7 @@ export const updatePOCompletionStatus = async (poNumber) => {
 export const getAllPOs = async () => {
   const [rows] = await pool.execute('SELECT * FROM purchase_orders ORDER BY date DESC');
   let captureMap = new Map();
-  let statusMap = new Map();
+  let scanMap = new Map();
   try {
     const [captures] = await pool.execute(
       'SELECT poNumber, approvalStatus, SUM(pieces) as totalPieces, COUNT(*) as count FROM weight_capture WHERE poNumber IS NOT NULL AND poNumber != "" GROUP BY poNumber, approvalStatus'
@@ -2259,6 +2273,45 @@ export const getAllPOs = async () => {
           if (isPending) cur.pending += pcs;
         });
       }
+    });
+  } catch (_) { }
+
+  try {
+    const [scanRows] = await pool.execute(
+      `SELECT lot_number, scan_type, person_name, scanned_at
+       FROM scans
+       WHERE lot_number IS NOT NULL AND TRIM(lot_number) != ''
+       ORDER BY scanned_at ASC, id ASC`
+    );
+    scanRows.forEach(sc => {
+      const rawRef = String(sc.lot_number || '').trim().toLowerCase();
+      if (!rawRef) return;
+      const cleanRef = rawRef.replace(/^po-?/i, '');
+      const st = String(sc.scan_type || '').toLowerCase().trim();
+      const person = String(sc.person_name || '').trim();
+      const scannedAt = sc.scanned_at ? String(sc.scanned_at) : '';
+      if (!person) return;
+
+      [rawRef, cleanRef, 'po-' + cleanRef].forEach(k => {
+        if (!scanMap.has(k)) {
+          scanMap.set(k, {
+            gate_scanned: '', gate_scanned_at: '',
+            material_scanned: '', material_scanned_at: '',
+            store_scanned: '', store_scanned_at: ''
+          });
+        }
+        const entry = scanMap.get(k);
+        if (st === 'gate_entry' || st === 'gate' || st === 'gate_in' || st === 'po_gate_in') {
+          entry.gate_scanned = person;
+          entry.gate_scanned_at = scannedAt;
+        } else if (st === 'material_in' || st === 'material_received' || st === 'receive' || st === 'po_received') {
+          entry.material_scanned = person;
+          entry.material_scanned_at = scannedAt;
+        } else if (st === 'store_scan' || st === 'store' || st === 'store_entry' || st === 'store_scanner' || st === 'po_store_scanned') {
+          entry.store_scanned = person;
+          entry.store_scanned_at = scannedAt;
+        }
+      });
     });
   } catch (_) { }
 
@@ -2292,6 +2345,13 @@ export const getAllPOs = async () => {
     }
 
     const sup = r.supervisorName || r.Supervisor || r.supervisor || r.supervisor_name || '';
+    const scanFallback = scanMap.get(rawPo) || scanMap.get(cleanPo) || scanMap.get('po-' + cleanPo) || {};
+    const gateScanned = String(r.gate_scanned || scanFallback.gate_scanned || '').trim();
+    const gateScannedAt = String(r.gate_scanned_at || scanFallback.gate_scanned_at || '').trim();
+    const materialScanned = String(r.material_scanned || scanFallback.material_scanned || '').trim();
+    const materialScannedAt = String(r.material_scanned_at || scanFallback.material_scanned_at || '').trim();
+    const storeScanned = String(r.store_scanned || scanFallback.store_scanned || '').trim();
+    const storeScannedAt = String(r.store_scanned_at || scanFallback.store_scanned_at || '').trim();
 
     return {
       ...r,
@@ -2300,6 +2360,12 @@ export const getAllPOs = async () => {
       items,
       totalOrdered,
       totalReceived,
+      gate_scanned: gateScanned,
+      gate_scanned_at: gateScannedAt,
+      material_scanned: materialScanned,
+      material_scanned_at: materialScannedAt,
+      store_scanned: storeScanned,
+      store_scanned_at: storeScannedAt,
       status: computedStatus
     };
   });
@@ -2374,11 +2440,28 @@ export const createPO = async (po) => {
 
   try {
     await pool.execute(
-      `REPLACE INTO purchase_orders
+      `INSERT INTO purchase_orders
         (id,poNumber,vendorName,designName,designCategory,
          items,subtotal,taxRate,tax,total,date,deliveryDate,status,
          requisitionRaisedBy,preparedBy,approvedBy,remarks,supervisorName)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+       ON DUPLICATE KEY UPDATE
+         vendorName = VALUES(vendorName),
+         designName = VALUES(designName),
+         designCategory = VALUES(designCategory),
+         items = VALUES(items),
+         subtotal = VALUES(subtotal),
+         taxRate = VALUES(taxRate),
+         tax = VALUES(tax),
+         total = VALUES(total),
+         date = VALUES(date),
+         deliveryDate = VALUES(deliveryDate),
+         status = VALUES(status),
+         requisitionRaisedBy = VALUES(requisitionRaisedBy),
+         preparedBy = VALUES(preparedBy),
+         approvedBy = VALUES(approvedBy),
+         remarks = VALUES(remarks),
+         supervisorName = VALUES(supervisorName)`,
       [finalId, cleanPo, po.vendorName || '',
         po.designName || '', po.designCategory || '', itemsJson,
         po.subtotal || 0, po.taxRate || 18, po.tax || 0, po.total || 0,
@@ -2462,6 +2545,77 @@ export const updatePOSignatures = async (idOrPo, { requisitionRaisedBy, prepared
     );
   }
   return { success: true };
+};
+
+export const updatePOScans = async (idOrPo, scansPayload = {}) => {
+  const cleanStr = String(idOrPo || '').trim();
+  const lowerStr = cleanStr.toLowerCase();
+  const digitsOnly = cleanStr.replace(/\D/g, '');
+  const now = new Date().toISOString().replace('T', ' ').substring(0, 19);
+
+  const [existingRows] = await pool.execute(
+    `SELECT * FROM purchase_orders WHERE id = ? OR LOWER(poNumber) = ? OR poNumber LIKE ? LIMIT 1`,
+    [cleanStr, lowerStr, digitsOnly ? `%${digitsOnly}%` : lowerStr]
+  );
+  const existing = existingRows[0];
+  if (!existing) {
+    throw new Error('Purchase order not found');
+  }
+
+  const gateVal = scansPayload.gate_scanned !== undefined ? String(scansPayload.gate_scanned || '').trim() : (existing.gate_scanned || '');
+  const gateAtVal = scansPayload.gate_scanned_at !== undefined
+    ? String(scansPayload.gate_scanned_at || '').trim()
+    : (gateVal && gateVal !== (existing.gate_scanned || '') ? now : (gateVal ? (existing.gate_scanned_at || now) : ''));
+
+  const matVal = scansPayload.material_scanned !== undefined ? String(scansPayload.material_scanned || '').trim() : (existing.material_scanned || '');
+  const matAtVal = scansPayload.material_scanned_at !== undefined
+    ? String(scansPayload.material_scanned_at || '').trim()
+    : (matVal && matVal !== (existing.material_scanned || '') ? now : (matVal ? (existing.material_scanned_at || now) : ''));
+
+  const storeVal = scansPayload.store_scanned !== undefined ? String(scansPayload.store_scanned || '').trim() : (existing.store_scanned || '');
+  const storeAtVal = scansPayload.store_scanned_at !== undefined
+    ? String(scansPayload.store_scanned_at || '').trim()
+    : (storeVal && storeVal !== (existing.store_scanned || '') ? now : (storeVal ? (existing.store_scanned_at || now) : ''));
+
+  await pool.execute(
+    `UPDATE purchase_orders
+     SET gate_scanned = ?, gate_scanned_at = ?,
+         material_scanned = ?, material_scanned_at = ?,
+         store_scanned = ?, store_scanned_at = ?
+     WHERE id = ?`,
+    [gateVal, gateAtVal, matVal, matAtVal, storeVal, storeAtVal, existing.id]
+  );
+
+  // Also log newly added scan stages into scans audit log
+  const poRef = existing.poNumber || cleanStr;
+  const vendor = existing.vendorName || 'PO Scan Update';
+  const stageLogPairs = [
+    ['gate_entry', gateVal, existing.gate_scanned],
+    ['material_in', matVal, existing.material_scanned],
+    ['store_scan', storeVal, existing.store_scanned]
+  ];
+  for (const [scanType, nextName, prevName] of stageLogPairs) {
+    if (nextName && nextName !== String(prevName || '').trim()) {
+      await pool.execute(
+        `INSERT INTO scans (lot_number, scan_type, person_name, material_name, quantity, supplier_name)
+         VALUES (?, ?, ?, 'PO Scan Update', 0, ?)`,
+        [poRef, scanType, nextName, vendor]
+      ).catch(() => { });
+    }
+  }
+
+  return {
+    success: true,
+    po: {
+      ...existing,
+      gate_scanned: gateVal,
+      gate_scanned_at: gateAtVal,
+      material_scanned: matVal,
+      material_scanned_at: matAtVal,
+      store_scanned: storeVal,
+      store_scanned_at: storeAtVal
+    }
+  };
 };
 
 export const getPOByNumberOrId = async (poIdentifier) => {
@@ -2948,63 +3102,140 @@ export const createScanEntry = async (scan) => {
     ]
   );
 
-  // 2. Mirror scan data into doori + zip tables based on scan_type
-  const lotNo = scan.lot_number || '';
+  // 2. Mirror scan data into doori + zip + purchase_orders tables based on scan_type
+  // Match specific PO Number FIRST so multiple POs under the same lot track independently;
+  // fall back to Lot_Number only when no row matches po_number (legacy lot-only scans).
+  const lotNo = String(scan.lot_number || '').trim();
   const now = new Date().toISOString().replace('T', ' ').substring(0, 19);
 
   if (scan.scan_type === 'gate_entry') {
-    // Update doori table — only gate entry fields
-    await pool.execute(
+    const [dooriPoRes] = await pool.execute(
       `UPDATE doori SET
          Gate_Entry_Person = ?,
          Gate_Entry_Date   = ?
-       WHERE LOWER(Lot_Number) = LOWER(?)`,
+       WHERE LOWER(TRIM(po_number)) = LOWER(?)`,
       [scan.person_name, now, lotNo]
     );
-    // Update zip table — only update the latest row for this lot (highest id)
-    await pool.execute(
+    const [zipPoRes] = await pool.execute(
       `UPDATE zip SET
          Gate_Entry_Person = ?,
          Gate_Entry_Date   = ?
-       WHERE id = (SELECT max_id FROM (SELECT MAX(id) as max_id FROM zip WHERE LOWER(Lot_Number) = LOWER(?)) AS sub)`,
+       WHERE LOWER(TRIM(po_number)) = LOWER(?)`,
       [scan.person_name, now, lotNo]
+    ).catch(() => [{ affectedRows: 0 }]);
+
+    if ((dooriPoRes?.affectedRows || 0) === 0 && (zipPoRes?.affectedRows || 0) === 0) {
+      await pool.execute(
+        `UPDATE doori SET
+           Gate_Entry_Person = ?,
+           Gate_Entry_Date   = ?
+         WHERE LOWER(Lot_Number) = LOWER(?)`,
+        [scan.person_name, now, lotNo]
+      );
+      await pool.execute(
+        `UPDATE zip SET
+           Gate_Entry_Person = ?,
+           Gate_Entry_Date   = ?
+         WHERE id = (SELECT max_id FROM (SELECT MAX(id) as max_id FROM zip WHERE LOWER(Lot_Number) = LOWER(?)) AS sub)`,
+        [scan.person_name, now, lotNo]
+      ).catch(() => { });
+    }
+    // Update purchase_orders table if lotNo matches a PO number or ID
+    await pool.execute(
+      `UPDATE purchase_orders SET
+         gate_scanned    = ?,
+         gate_scanned_at = ?
+       WHERE LOWER(TRIM(poNumber)) = LOWER(TRIM(?)) OR LOWER(TRIM(id)) = LOWER(TRIM(?))`,
+      [scan.person_name, now, lotNo, lotNo]
     ).catch(() => { });
 
   } else if (scan.scan_type === 'material_in') {
-    await pool.execute(
+    const [dooriPoRes] = await pool.execute(
       `UPDATE doori SET
          Material_Received_By   = ?,
          Material_Received_Date = ?
-       WHERE LOWER(Lot_Number) = LOWER(?)`,
+       WHERE LOWER(TRIM(po_number)) = LOWER(?)`,
       [scan.person_name, now, lotNo]
     );
-    // Update only the latest zip row for this lot
-    await pool.execute(
+    const [zipPoRes] = await pool.execute(
       `UPDATE zip SET
          Material_Received_By   = ?,
          Material_Received_Date = ?
-       WHERE id = (SELECT max_id FROM (SELECT MAX(id) as max_id FROM zip WHERE LOWER(Lot_Number) = LOWER(?)) AS sub)`,
+       WHERE LOWER(TRIM(po_number)) = LOWER(?)`,
       [scan.person_name, now, lotNo]
+    ).catch(() => [{ affectedRows: 0 }]);
+
+    if ((dooriPoRes?.affectedRows || 0) === 0 && (zipPoRes?.affectedRows || 0) === 0) {
+      await pool.execute(
+        `UPDATE doori SET
+           Material_Received_By   = ?,
+           Material_Received_Date = ?
+         WHERE LOWER(Lot_Number) = LOWER(?)`,
+        [scan.person_name, now, lotNo]
+      );
+      await pool.execute(
+        `UPDATE zip SET
+           Material_Received_By   = ?,
+           Material_Received_Date = ?
+         WHERE id = (SELECT max_id FROM (SELECT MAX(id) as max_id FROM zip WHERE LOWER(Lot_Number) = LOWER(?)) AS sub)`,
+        [scan.person_name, now, lotNo]
+      ).catch(() => { });
+    }
+    // Update purchase_orders table if lotNo matches a PO number or ID
+    await pool.execute(
+      `UPDATE purchase_orders SET
+         material_scanned    = ?,
+         material_scanned_at = ?
+       WHERE LOWER(TRIM(poNumber)) = LOWER(TRIM(?)) OR LOWER(TRIM(id)) = LOWER(TRIM(?))`,
+      [scan.person_name, now, lotNo, lotNo]
+    ).catch(() => { });
+
+  } else if (scan.scan_type === 'store_scan' || scan.scan_type === 'store_entry') {
+    // Update purchase_orders store_scanned details when Store Scanner QR is scanned
+    await pool.execute(
+      `UPDATE purchase_orders SET
+         store_scanned    = ?,
+         store_scanned_at = ?
+       WHERE LOWER(TRIM(poNumber)) = LOWER(TRIM(?)) OR LOWER(TRIM(id)) = LOWER(TRIM(?))`,
+      [scan.person_name, now, lotNo, lotNo]
     ).catch(() => { });
 
   } else if (scan.scan_type === 'supplier_entry') {
-    await pool.execute(
+    const [dooriPoRes] = await pool.execute(
       `UPDATE doori SET
          Supplier_Name         = COALESCE(NULLIF(?, ''), Supplier_Name),
          Supplier_Entry_Person = ?,
          Material_Entry_Date   = ?
-       WHERE LOWER(Lot_Number) = LOWER(?)`,
+       WHERE LOWER(TRIM(po_number)) = LOWER(?)`,
       [scan.supplier_name, scan.person_name, now, lotNo]
     );
-    // Update only the latest zip row for this lot
-    await pool.execute(
+    const [zipPoRes] = await pool.execute(
       `UPDATE zip SET
          Supplier_Name         = COALESCE(NULLIF(?, ''), Supplier_Name),
          Supplier_Entry_Person = ?,
          Material_Entry_Date   = ?
-       WHERE id = (SELECT max_id FROM (SELECT MAX(id) as max_id FROM zip WHERE LOWER(Lot_Number) = LOWER(?)) AS sub)`,
+       WHERE LOWER(TRIM(po_number)) = LOWER(?)`,
       [scan.supplier_name, scan.person_name, now, lotNo]
-    ).catch(() => { });
+    ).catch(() => [{ affectedRows: 0 }]);
+
+    if ((dooriPoRes?.affectedRows || 0) === 0 && (zipPoRes?.affectedRows || 0) === 0) {
+      await pool.execute(
+        `UPDATE doori SET
+           Supplier_Name         = COALESCE(NULLIF(?, ''), Supplier_Name),
+           Supplier_Entry_Person = ?,
+           Material_Entry_Date   = ?
+         WHERE LOWER(Lot_Number) = LOWER(?)`,
+        [scan.supplier_name, scan.person_name, now, lotNo]
+      );
+      await pool.execute(
+        `UPDATE zip SET
+           Supplier_Name         = COALESCE(NULLIF(?, ''), Supplier_Name),
+           Supplier_Entry_Person = ?,
+           Material_Entry_Date   = ?
+         WHERE id = (SELECT max_id FROM (SELECT MAX(id) as max_id FROM zip WHERE LOWER(Lot_Number) = LOWER(?)) AS sub)`,
+        [scan.supplier_name, scan.person_name, now, lotNo]
+      ).catch(() => { });
+    }
   } else if (scan.scan_type === 'rgp_entry') {
     // Outward gate pass issue
     await pool.execute(
@@ -3386,16 +3617,16 @@ export const createRgp = async (rgp) => {
   const entriesJson = rgp.entries ? JSON.stringify(rgp.entries) : '[]';
   await pool.execute(
     `INSERT INTO rgp 
-      (rgpNo, date, vendor, rgpType, department, purpose, expectedReturnDate, vehicleNo, preparedBy, authorizedBy, remarks, entries)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (rgpNo, date, vendor, rgpType, department, purpose, expectedReturnDate, vehicleNo, preparedBy, authorizedBy, supervisor, remarks, entries)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON DUPLICATE KEY UPDATE
       date=VALUES(date), vendor=VALUES(vendor), rgpType=VALUES(rgpType), department=VALUES(department), 
       purpose=VALUES(purpose), expectedReturnDate=VALUES(expectedReturnDate), vehicleNo=VALUES(vehicleNo), 
-      preparedBy=VALUES(preparedBy), authorizedBy=VALUES(authorizedBy), remarks=VALUES(remarks), entries=VALUES(entries)`,
+      preparedBy=VALUES(preparedBy), authorizedBy=VALUES(authorizedBy), supervisor=VALUES(supervisor), remarks=VALUES(remarks), entries=VALUES(entries)`,
     [
       rgp.rgpNo, rgp.date, rgp.vendor, rgp.rgpType, rgp.department || '', rgp.purpose || '',
       rgp.expectedReturnDate || '', rgp.vehicleNo || '', rgp.preparedBy || '', rgp.authorizedBy || '',
-      rgp.remarks || '', entriesJson
+      rgp.supervisor || rgp.supervisorName || '', rgp.remarks || '', entriesJson
     ]
   );
 };
