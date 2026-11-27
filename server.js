@@ -3713,7 +3713,8 @@ app.get('/api/po-number/next/:type', async (req, res) => {
     if (!['zip', 'doori', 'bone', 'bone_issue', 'elastic', 'elastic_issue', 'elastic_wo', 'bone_wo', 'tape_wo'].includes(type)) {
       return res.status(400).json({ error: 'Type must be zip, doori, bone, bone_issue, elastic, elastic_issue, elastic_wo, bone_wo, or tape_wo.' });
     }
-    const poNumber = await getNextPoNumber(type);
+    const peek = req.query.peek === '1' || req.query.peek === 'true';
+    const poNumber = await getNextPoNumber(type, { peek });
     res.status(200).json({ poNumber });
   } catch (err) {
     console.error('API GET /api/po-number/next error:', err.message);

@@ -2938,7 +2938,7 @@ export const getAllHistory = async () => {
 };
 
 // ── PO Number counter (atomic, stored in settings) ──────────────────────────
-export const getNextPoNumber = async (type) => {
+export const getNextPoNumber = async (type, options = {}) => {
   // Without Lot sequences: elastic-w/o-1, bone-w/o-1, tape-w/o-1, other-w/o-1 (strict sequential auto-increment)
   if (type === 'elastic_wo' || type === 'elastic-wo' || type === 'elastic_w_o') {
     const prefix = 'elastic-w/o-';
@@ -3037,20 +3037,32 @@ export const getNextPoNumber = async (type) => {
     }
   }
 
-  // type = 'zip' → returns 'ZIP-PO-0001' | type = 'doori' → returns 'DORI-PO-0001' | type = 'bone'/'bone_issue' → returns 'BONE-ISSUE-0001' | type = 'elastic'/'elastic_issue' → returns 'ELASTIC-ISSUE-0001'
+  // type = 'zip' → returns 'ZIP-PO-0001' | type = 'doori' → returns 'DORI-PO-15001' | type = 'bone'/'bone_issue' → returns 'BONE-ISSUE-0001' | type = 'elastic'/'elastic_issue' → returns 'ELASTIC-ISSUE-0001'
   const key = type === 'zip' ? 'zip_po_counter' : (type === 'bone' || type === 'bone_issue') ? 'bone_issue_counter' : (type === 'elastic' || type === 'elastic_issue') ? 'elastic_issue_counter' : 'doori_po_counter';
   const prefix = type === 'zip' ? 'ZIP-PO' : (type === 'bone' || type === 'bone_issue') ? 'BONE-ISSUE' : (type === 'elastic' || type === 'elastic_issue') ? 'ELASTIC-ISSUE' : 'DORI-PO';
+  const minBase = key === 'doori_po_counter' ? 15000 : 0;
 
-  // Use a transaction to safely increment
+  // Use a transaction to safely increment (or read-only peek when options.peek is true)
   const conn = await pool.getConnection();
   try {
+    if (options?.peek) {
+      const [[row]] = await conn.execute('SELECT setting_value FROM settings WHERE setting_key = ?', [key]);
+      const currentVal = parseInt(row?.setting_value || '0', 10) || 0;
+      const next = Math.max(currentVal, minBase) + 1;
+      return `${prefix}-${String(next).padStart(4, '0')}`;
+    }
+
     await conn.beginTransaction();
     await conn.execute('SELECT setting_value FROM settings WHERE setting_key = ? FOR UPDATE', [key]);
     const [[row]] = await conn.execute('SELECT setting_value FROM settings WHERE setting_key = ?', [key]);
-    const next = (parseInt(row?.setting_value || '0') + 1);
-    await conn.execute('UPDATE settings SET setting_value = ? WHERE setting_key = ?', [String(next), key]);
+    const currentVal = parseInt(row?.setting_value || '0', 10) || 0;
+    const next = Math.max(currentVal, minBase) + 1;
+    await conn.execute(
+      'INSERT INTO settings (setting_key, setting_value) VALUES (?, ?) ON DUPLICATE KEY UPDATE setting_value = ?',
+      [key, String(next), String(next)]
+    );
     await conn.commit();
-    // Format: ZIP-PO-0001 (padded to 4 digits)
+    // Format: ZIP-PO-0001 (padded to at least 4 digits; DORI-PO starts at 15001)
     return `${prefix}-${String(next).padStart(4, '0')}`;
   } catch (e) {
     await conn.rollback();
