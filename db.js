@@ -633,7 +633,6 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
     vehicleNo            VARCHAR(100) DEFAULT '',
     preparedBy           VARCHAR(255) DEFAULT '',
     authorizedBy         VARCHAR(255) DEFAULT '',
-    supervisor           VARCHAR(255) DEFAULT '',
     remarks              TEXT,
     entries              LONGTEXT,
     status               VARCHAR(50) DEFAULT 'Dispatched',
@@ -641,7 +640,6 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
   )`);
   try { await pool.execute(`ALTER TABLE rgp ADD COLUMN entries LONGTEXT`); } catch (_) { }
   try { await pool.execute(`ALTER TABLE rgp ADD COLUMN status VARCHAR(50) DEFAULT 'Dispatched'`); } catch (_) { }
-  try { await pool.execute(`ALTER TABLE rgp ADD COLUMN supervisor VARCHAR(255) DEFAULT ''`); } catch (_) { }
 
   // Old RGP (Historical Returnable Gate Pass Archive synced from Google Sheets)
   await pool.execute(`CREATE TABLE IF NOT EXISTS old_rgp (
@@ -3617,16 +3615,16 @@ export const createRgp = async (rgp) => {
   const entriesJson = rgp.entries ? JSON.stringify(rgp.entries) : '[]';
   await pool.execute(
     `INSERT INTO rgp 
-      (rgpNo, date, vendor, rgpType, department, purpose, expectedReturnDate, vehicleNo, preparedBy, authorizedBy, supervisor, remarks, entries)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (rgpNo, date, vendor, rgpType, department, purpose, expectedReturnDate, vehicleNo, preparedBy, authorizedBy, remarks, entries)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON DUPLICATE KEY UPDATE
       date=VALUES(date), vendor=VALUES(vendor), rgpType=VALUES(rgpType), department=VALUES(department), 
       purpose=VALUES(purpose), expectedReturnDate=VALUES(expectedReturnDate), vehicleNo=VALUES(vehicleNo), 
-      preparedBy=VALUES(preparedBy), authorizedBy=VALUES(authorizedBy), supervisor=VALUES(supervisor), remarks=VALUES(remarks), entries=VALUES(entries)`,
+      preparedBy=VALUES(preparedBy), authorizedBy=VALUES(authorizedBy), remarks=VALUES(remarks), entries=VALUES(entries)`,
     [
       rgp.rgpNo, rgp.date, rgp.vendor, rgp.rgpType, rgp.department || '', rgp.purpose || '',
       rgp.expectedReturnDate || '', rgp.vehicleNo || '', rgp.preparedBy || '', rgp.authorizedBy || '',
-      rgp.supervisor || rgp.supervisorName || '', rgp.remarks || '', entriesJson
+      rgp.remarks || '', entriesJson
     ]
   );
 };
