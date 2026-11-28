@@ -4,7 +4,6 @@ import compression from 'compression';
 import dotenv from 'dotenv';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
-import nodemailer from 'nodemailer';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
@@ -49,6 +48,7 @@ import {
   getDesignById,
   createScanEntry,
   getAllScans,
+  getAllScanAppEntries,
   getAllCuttingHeaders,
   getSearchableDesigns,
   getSearchableCuttingHeaders,
@@ -124,7 +124,6 @@ import {
   resequenceConeItemCodesSql
 } from './db.js';
 import pool from './db.js';
-import cloudinary from './config/cloudinary.js';
 import {
   syncOldPurchaseOrdersFromGoogleSheet,
   getOldPurchaseOrders,
@@ -323,6 +322,67 @@ function invalidateCache(prefix) {
   }
 }
 
+// Optional L2 Redis cache (gracefully inactive unless REDIS_URL is set & redis package installed)
+let redisClientPromise = null;
+async function getRedisClient() {
+  if (!process.env.REDIS_URL) return null;
+  if (!redisClientPromise) {
+    redisClientPromise = (async () => {
+      try {
+        const { createClient } = await import('redis');
+        const client = createClient({
+          url: process.env.REDIS_URL,
+          socket: { connectTimeout: 2000, reconnectStrategy: false }
+        });
+        client.on('error', () => { });
+        await client.connect();
+        console.log('[Cache] Connected to Redis L2 cache.');
+        return client;
+      } catch (err) {
+        console.warn('[Cache] Redis unavailable, using L1 in-memory cache:', err.message);
+        return null;
+      }
+    })();
+  }
+  return redisClientPromise;
+}
+
+async function getCachedAsync(key) {
+  const mem = getCached(key);
+  if (mem !== null) return mem;
+  const redis = await getRedisClient();
+  if (!redis) return null;
+  try {
+    const raw = await redis.get(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    setCached(key, parsed, 30000);
+    return parsed;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function setCachedAsync(key, data, ttlMs = 30000) {
+  setCached(key, data, ttlMs);
+  const redis = await getRedisClient();
+  if (!redis) return;
+  try {
+    await redis.set(key, JSON.stringify(data), { PX: ttlMs });
+  } catch (_) { }
+}
+
+async function invalidateCacheAsync(prefix) {
+  invalidateCache(prefix);
+  const redis = await getRedisClient();
+  if (!redis) return;
+  try {
+    const pattern = prefix ? `${prefix}*` : '*';
+    const keys = await redis.keys(pattern);
+    if (keys.length > 0) await redis.del(keys);
+  } catch (_) { }
+}
+
 // ── In-Memory APM Metrics Tracker ───────────────────────────────────────────
 const metricsTracker = {
   totalRequests: 0,
@@ -455,8 +515,9 @@ app.get('/api/metrics', (req, res) => {
   res.status(200).json(metricsTracker.getMetrics());
 });
 
-// Mail Transporter Configuration
-const getTransporter = () => {
+// Mail Transporter Configuration (lazy-loaded to avoid startup overhead)
+const getTransporter = async () => {
+  const { default: nodemailer } = await import('nodemailer');
   // If SMTP_SERVICE is set to gmail or if user entered credentials without host, default to Gmail service config
   if (process.env.SMTP_SERVICE === 'gmail' || (process.env.SMTP_USER && process.env.SMTP_PASS && !process.env.SMTP_HOST)) {
     return nodemailer.createTransport({
@@ -485,7 +546,7 @@ const getTransporter = () => {
 
 // Send OTP function
 const sendOtpEmail = async (email, name, otpCode) => {
-  const transporter = getTransporter();
+  const transporter = await getTransporter();
 
   if (transporter) {
     try {
@@ -1162,6 +1223,7 @@ app.post('/api/upload-cloudinary-image', async (req, res) => {
     const { base64, folder } = req.body;
     if (!base64) return res.status(400).json({ error: 'No image data provided' });
 
+    const { default: cloudinary } = await import('./config/cloudinary.js');
     const uploadResponse = await cloudinary.uploader.upload(base64, {
       folder: folder || 'accessories_uploads',
       resource_type: 'image'
@@ -2983,14 +3045,33 @@ app.get('/api/image-proxy', async (req, res) => {
   }
 });
 
-// GET all designs from SQLite/MySQL
+// GET all designs from SQLite/MySQL (with optional ?limit=&offset=&summary=true & 30s cache)
 app.get('/api/designs', async (req, res) => {
   try {
-    const designs = await getAllDesigns();
-    const parsed = designs.map(d => ({
-      ...d,
-      bom: typeof d.bom === 'string' ? JSON.parse(d.bom) : d.bom
-    }));
+    const limit = parseInt(req.query.limit, 10);
+    const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
+    const summary = req.query.summary === 'true' || req.query.summary === '1';
+    const cacheKey = `designs_${summary ? 'sum' : 'full'}_${isNaN(limit) ? 'all' : limit}_${offset}`;
+    const cached = await getCachedAsync(cacheKey);
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
+      return res.status(200).json(cached);
+    }
+    const designs = await getAllDesigns({
+      limit: isNaN(limit) ? undefined : limit,
+      offset,
+      summary
+    });
+    const parsed = designs.map(d => {
+      if (summary) return { ...d, bom: [] };
+      let parsedBom = d.bom;
+      if (typeof d.bom === 'string') {
+        try { parsedBom = JSON.parse(d.bom); } catch (_) { parsedBom = []; }
+      }
+      return { ...d, bom: parsedBom };
+    });
+    await setCachedAsync(cacheKey, parsed, 30000);
+    res.setHeader('X-Cache', 'MISS');
     res.status(200).json(parsed);
   } catch (err) {
     console.error('API GET /api/designs error:', err.message);
@@ -3044,6 +3125,7 @@ app.post('/api/designs', async (req, res) => {
       });
       invalidateCache('approval_requests');
     }
+    invalidateCacheAsync('designs');
 
     res.status(201).json({ message: 'Design saved successfully.', design });
   } catch (err) {
@@ -3061,6 +3143,7 @@ app.put('/api/designs/:id/status', async (req, res) => {
 
     const action = status === 'Approved' ? 'approved' : 'rejected';
     await createHistoryEntry(id, action, actorName || 'Admin', comments || '');
+    invalidateCacheAsync('designs');
 
     res.status(200).json({ message: 'Design status updated successfully.' });
   } catch (err) {
@@ -3092,6 +3175,7 @@ app.put('/api/designs/:id', async (req, res) => {
     };
     await createDesign(serialized);
     await createHistoryEntry(id, 'updated', actorName, `Lot updated with category ${design.category || 'N/A'}, style ${design.style || 'N/A'}`);
+    invalidateCacheAsync('designs');
 
     res.status(200).json({ message: 'Design updated successfully.', design: serialized });
   } catch (err) {
@@ -3117,6 +3201,7 @@ app.put('/api/designs/:id/mapping', async (req, res) => {
     };
     await createDesign(updated);
     await createHistoryEntry(id, 'mapping_updated', actorName || 'Designer', `BOM material mapping updated for Lot #${id}`);
+    invalidateCacheAsync('designs');
     res.status(200).json({ success: true, message: 'BOM material mapping updated successfully.', design: { ...updated, bom: updatedBom } });
   } catch (err) {
     console.error('API PUT /api/designs/:id/mapping error:', err.message);
@@ -3349,11 +3434,23 @@ app.put('/api/approval-requests/:id/status', async (req, res) => {
 
 // ── Purchase Order Routes ───────────────────────────────────────────────────
 
-// GET all purchase orders with optional filtering (?material=..., ?status=..., ?search=...)
+// GET all purchase orders with optional filtering & pagination (?material=..., ?status=..., ?search=..., ?limit=..., ?offset=...)
 app.get('/api/pos', async (req, res) => {
   try {
     const { material, search, status, vendor } = req.query;
-    let pos = await getAllPOs();
+    const limit = parseInt(req.query.limit, 10);
+    const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
+    const hasFilter = Boolean((material && material !== 'all') || (status && status !== 'all') || (vendor && vendor !== 'all') || search);
+    const sqlLimit = (!hasFilter && !isNaN(limit) && limit > 0) ? limit : undefined;
+    const cacheKey = `pos_${sqlLimit || 'all'}_${sqlLimit ? offset : 0}`;
+
+    let pos = await getCachedAsync(cacheKey);
+    const wasCached = Boolean(pos);
+    if (!pos) {
+      pos = await getAllPOs({ limit: sqlLimit, offset });
+      await setCachedAsync(cacheKey, pos, 30000);
+    }
+    res.setHeader('X-Cache', wasCached ? 'HIT' : 'MISS');
 
     if (material && material !== 'all') {
       const matLower = String(material).toLowerCase().trim();
@@ -3605,6 +3702,7 @@ app.post('/api/pos', async (req, res) => {
   try {
     const po = req.body;
     const savedPo = await createPO(po);
+    invalidateCacheAsync('pos_');
     res.status(201).json({ message: 'Purchase order saved.', po: savedPo });
   } catch (err) {
     console.error('API POST /api/pos error:', err.message);
@@ -3617,6 +3715,7 @@ app.put('/api/pos/:id/status', async (req, res) => {
   try {
     const { status } = req.body;
     await updatePOStatus(req.params.id, status);
+    invalidateCacheAsync('pos_');
     res.status(200).json({ message: 'PO status updated.' });
   } catch (err) {
     console.error('API PUT /api/pos/:id/status error:', err.message);
@@ -3629,6 +3728,7 @@ app.put('/api/pos/:id/signatures', async (req, res) => {
   try {
     const { requisitionRaisedBy, preparedBy, approvedBy, supervisorName } = req.body;
     await updatePOSignatures(req.params.id, { requisitionRaisedBy, preparedBy, approvedBy, supervisorName });
+    invalidateCacheAsync('pos_');
     res.status(200).json({ success: true, message: 'PO signatures updated.' });
   } catch (err) {
     console.error('API PUT /api/pos/:id/signatures error:', err.message);
@@ -3640,6 +3740,7 @@ app.put('/api/pos/:id/signatures', async (req, res) => {
 app.put('/api/pos/:id/scans', async (req, res) => {
   try {
     const result = await updatePOScans(req.params.id, req.body || {});
+    invalidateCacheAsync('pos_');
     res.status(200).json(result);
   } catch (err) {
     console.error('API PUT /api/pos/:id/scans error:', err.message);
@@ -3849,10 +3950,23 @@ app.put('/api/settings/:key', async (req, res) => {
 
 // ── Issue Log Routes ────────────────────────────────────────────────────────
 
-// GET all material issue/return logs
+// GET all material issue/return logs (with optional ?limit=&offset= & 30s cache)
 app.get('/api/issue-logs', async (req, res) => {
   try {
-    const logs = await getAllIssueLogs();
+    const limit = parseInt(req.query.limit, 10);
+    const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
+    const cacheKey = `issue_logs_${isNaN(limit) ? 'all' : limit}_${offset}`;
+    const cached = await getCachedAsync(cacheKey);
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
+      return res.status(200).json(cached);
+    }
+    const logs = await getAllIssueLogs({
+      limit: isNaN(limit) ? undefined : limit,
+      offset
+    });
+    await setCachedAsync(cacheKey, logs, 30000);
+    res.setHeader('X-Cache', 'MISS');
     res.status(200).json(logs);
   } catch (err) {
     console.error('API GET /api/issue-logs error:', err.message);
@@ -3864,6 +3978,7 @@ app.get('/api/issue-logs', async (req, res) => {
 app.post('/api/issue-logs', async (req, res) => {
   try {
     await createIssueLog(req.body);
+    invalidateCacheAsync('issue_logs_');
     res.status(201).json({ message: 'Issue log saved.' });
   } catch (err) {
     console.error('API POST /api/issue-logs error:', err.message);
@@ -4372,6 +4487,8 @@ app.post('/api/scans', async (req, res) => {
       supplier_name,
       rgp_payload
     });
+    invalidateCacheAsync('pos_');
+    invalidateCacheAsync('scan_app_');
     res.status(201).json({ message: 'Scan entry saved successfully!' });
   } catch (err) {
     console.error('API POST /api/scans error:', err.message);
@@ -4387,6 +4504,30 @@ app.get('/api/scans', async (req, res) => {
   } catch (err) {
     console.error('API GET /api/scans error:', err.message);
     res.status(500).json({ error: 'Failed to retrieve scanned logs.' });
+  }
+});
+
+// GET unified scan_app entries (RGP, PO, Zip, Dori with updated_at)
+app.get('/api/scan-app', async (req, res) => {
+  try {
+    const limit = parseInt(req.query.limit, 10);
+    const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
+    const cacheKey = `scan_app_${isNaN(limit) ? 'all' : limit}_${offset}`;
+    const cached = await getCachedAsync(cacheKey);
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
+      return res.status(200).json(cached);
+    }
+    const entries = await getAllScanAppEntries({
+      limit: isNaN(limit) ? undefined : limit,
+      offset
+    });
+    await setCachedAsync(cacheKey, entries, 15000);
+    res.setHeader('X-Cache', 'MISS');
+    res.status(200).json(entries);
+  } catch (err) {
+    console.error('API GET /api/scan-app error:', err.message);
+    res.status(500).json({ error: 'Failed to retrieve scan_app entries.' });
   }
 });
 
@@ -5925,48 +6066,27 @@ const server = app.listen(PORT, HOST, () => {
   setTimeout(runKeepAliveHealthCheck, 30000);
   setInterval(runKeepAliveHealthCheck, KEEP_ALIVE_INTERVAL_MS);
 
-  // Background Auto-Sync Google Sheets to Database with 10s warmup delay
+  // Deferred & Sequential Background Google Sheets Sync (runs 60s after startup so login & UI requests get full DB pool)
+  const runSequentialBackgroundSync = async (labelPrefix = 'Periodic 30-minute sync') => {
+    try {
+      await syncGoogleSheetsToDb(false).catch(err => console.warn(`[Incremental Sync Worker] ${labelPrefix} warning:`, err.message));
+      await syncOldDoriFromGoogleSheet().catch(err => console.warn(`[Old Dori Sync Worker] ${labelPrefix} warning:`, err.message));
+      await syncOldZipFromGoogleSheet().catch(err => console.warn(`[Old Zip Sync Worker] ${labelPrefix} warning:`, err.message));
+      await syncOldRgpFromGoogleSheet().catch(err => console.warn(`[Old RGP Sync Worker] ${labelPrefix} warning:`, err.message));
+      invalidateCacheAsync('designs_');
+    } catch (syncErr) {
+      console.warn('[Background Sync Worker] Notice:', syncErr.message);
+    }
+  };
+
   setTimeout(() => {
-    console.log('[Incremental Sync Worker] Initiating startup Google Sheets synchronization to MySQL database...');
-    syncGoogleSheetsToDb(false).catch(err => console.warn('[Incremental Sync Worker] Startup sync warning:', err.message));
-  }, 10000);
-
-  // Dedicated Incremental Sync Background Worker every 30 minutes (1800 seconds)
-  setInterval(() => {
-    syncGoogleSheetsToDb(false).catch(err => console.warn('[Incremental Sync Worker] Sync warning:', err.message));
-  }, 30 * 60 * 1000);
-
-  // Background Auto-Sync Old RGP from Google Sheets to MySQL every 30 minutes with 20s warmup delay
-  setTimeout(() => {
-    console.log('[Old RGP Sync Worker] Initiating startup Old RGP synchronization to MySQL database...');
-    syncOldRgpFromGoogleSheet().catch(err => console.warn('[Old RGP Sync Worker] Startup sync warning:', err.message));
-  }, 20000);
-
-  setInterval(() => {
-    console.log('[Old RGP Sync Worker] Periodic 30-minute sync: checking Google Sheets for new Old RGP entries...');
-    syncOldRgpFromGoogleSheet().catch(err => console.warn('[Old RGP Sync Worker] Periodic sync warning:', err.message));
-  }, 30 * 60 * 1000);
-
-  // Background Auto-Sync Old Dori from Google Sheets (dori_google_sheet) to MySQL old_doori
-  setTimeout(() => {
-    console.log('[Old Dori Sync Worker] Initiating startup Old Dori synchronization to MySQL old_doori...');
-    syncOldDoriFromGoogleSheet().catch(err => console.warn('[Old Dori Sync Worker] Startup sync warning:', err.message));
-  }, 15000);
+    console.log('[Background Sync Worker] Starting staggered Google Sheets synchronization...');
+    runSequentialBackgroundSync('Startup sync');
+  }, 60000);
 
   setInterval(() => {
-    console.log('[Old Dori Sync Worker] Periodic 30-minute sync: checking Google Sheet for updated_at changes...');
-    syncOldDoriFromGoogleSheet().catch(err => console.warn('[Old Dori Sync Worker] Periodic sync warning:', err.message));
-  }, 30 * 60 * 1000);
-
-  // Background Auto-Sync Old Zip from Google Sheets (zip_google_sheet) to MySQL old_zip
-  setTimeout(() => {
-    console.log('[Old Zip Sync Worker] Initiating startup Old Zip synchronization to MySQL old_zip...');
-    syncOldZipFromGoogleSheet().catch(err => console.warn('[Old Zip Sync Worker] Startup sync warning:', err.message));
-  }, 18000);
-
-  setInterval(() => {
-    console.log('[Old Zip Sync Worker] Periodic 30-minute sync: checking Google Sheet for updated_at changes...');
-    syncOldZipFromGoogleSheet().catch(err => console.warn('[Old Zip Sync Worker] Periodic sync warning:', err.message));
+    console.log('[Background Sync Worker] Running periodic 30-minute Google Sheets sync...');
+    runSequentialBackgroundSync('Periodic 30-minute sync');
   }, 30 * 60 * 1000);
 });
 

@@ -5,7 +5,18 @@ import pool from './db.js';
  * STRICT: NO demo data, NO default materials, NO fake records are inserted.
  */
 export const initConeTables = async () => {
+  const CONE_SCHEMA_VERSION = '2026-11-28-v1';
   try {
+    try {
+      const [[vRow]] = await pool.execute(
+        "SELECT setting_value FROM settings WHERE setting_key = 'cone_schema_init_version' LIMIT 1"
+      );
+      if (vRow && vRow.setting_value === CONE_SCHEMA_VERSION) {
+        console.log(`[CONE MODULE] Schema already initialized (${CONE_SCHEMA_VERSION}). Fast startup enabled.`);
+        return;
+      }
+    } catch (_) { }
+
     // 0. Dedicated atomic sequence tracking table
     await pool.execute(`
       CREATE TABLE IF NOT EXISTS cone_sequences (
@@ -208,6 +219,13 @@ export const initConeTables = async () => {
         VALUES ('YARN - RACK 1', 'YARN', 54)
         ON DUPLICATE KEY UPDATE capacity = 54
       `);
+    } catch (_) { }
+
+    try {
+      await pool.execute(
+        "INSERT INTO settings (setting_key, setting_value) VALUES ('cone_schema_init_version', ?) ON DUPLICATE KEY UPDATE setting_value = ?",
+        [CONE_SCHEMA_VERSION, CONE_SCHEMA_VERSION]
+      );
     } catch (_) { }
 
     console.log('[CONE MODULE] 5 independent cone tables and sequence registry initialized.');

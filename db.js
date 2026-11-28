@@ -2,7 +2,6 @@ import mysql from 'mysql2/promise';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import cloudinary from './config/cloudinary.js';
 
 // Auto-upload helper for any base64 image strings entering the database
 export async function uploadBase64ToCloudinary(imageSource, folder = 'accessories/uploads') {
@@ -10,6 +9,7 @@ export async function uploadBase64ToCloudinary(imageSource, folder = 'accessorie
     return imageSource || '';
   }
   try {
+    const { default: cloudinary } = await import('./config/cloudinary.js');
     const res = await cloudinary.uploader.upload(imageSource, {
       folder,
       resource_type: 'image'
@@ -58,13 +58,13 @@ const getPoolConfig = () => {
             database: publicUrl.pathname.replace(/^\//, '') || 'railway',
             ssl: { rejectUnauthorized: false },
             waitForConnections: true,
-            connectionLimit: 6,
-            maxIdle: 2,
-            idleTimeout: 15000,
+            connectionLimit: 10,
+            maxIdle: 5,
+            idleTimeout: 30000,
             queueLimit: 0,
             enableKeepAlive: true,
             keepAliveInitialDelay: 5000,
-            connectTimeout: 20000,
+            connectTimeout: 10000,
           };
         }
       }
@@ -77,13 +77,13 @@ const getPoolConfig = () => {
         database: parsedUrl.pathname.replace(/^\//, '') || 'defaultdb',
         ssl: parsedUrl.hostname.includes('railway.internal') ? false : { rejectUnauthorized: false },
         waitForConnections: true,
-        connectionLimit: 6,
-        maxIdle: 2,
-        idleTimeout: 15000,
+        connectionLimit: 10,
+        maxIdle: 5,
+        idleTimeout: 30000,
         queueLimit: 0,
         enableKeepAlive: true,
         keepAliveInitialDelay: 5000,
-        connectTimeout: 20000,
+        connectTimeout: 10000,
       };
     } catch (e) {
       console.warn('[DB] Could not parse connection URL, falling back to individual variables:', e.message);
@@ -198,18 +198,17 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
       console.log('[DB] MySQL connected successfully.');
       connected = true;
 
-      // Auto-tune MySQL runtime parameters to minimize Railway RAM footprint
-      try {
-        await pool.execute('SET GLOBAL max_connections = 40').catch(() => { });
-        await pool.execute('SET GLOBAL table_open_cache = 400').catch(() => { });
-        await pool.execute('SET GLOBAL table_definition_cache = 400').catch(() => { });
-        await pool.execute('SET GLOBAL key_buffer_size = 16777216').catch(() => { });
-        await pool.execute('SET GLOBAL sort_buffer_size = 262144').catch(() => { });
-        await pool.execute('SET GLOBAL join_buffer_size = 262144').catch(() => { });
-        await pool.execute('SET GLOBAL read_buffer_size = 131072').catch(() => { });
-        await pool.execute('SET GLOBAL read_rnd_buffer_size = 262144').catch(() => { });
-        console.log('[DB] Applied low-memory runtime configuration (40 max connections, 400 table cache).');
-      } catch (_) { }
+      // Auto-tune MySQL runtime parameters in parallel to minimize Railway RAM footprint
+      Promise.allSettled([
+        pool.execute('SET GLOBAL max_connections = 40'),
+        pool.execute('SET GLOBAL table_open_cache = 400'),
+        pool.execute('SET GLOBAL table_definition_cache = 400'),
+        pool.execute('SET GLOBAL key_buffer_size = 16777216'),
+        pool.execute('SET GLOBAL sort_buffer_size = 262144'),
+        pool.execute('SET GLOBAL join_buffer_size = 262144'),
+        pool.execute('SET GLOBAL read_buffer_size = 131072'),
+        pool.execute('SET GLOBAL read_rnd_buffer_size = 262144')
+      ]).catch(() => { });
       break;
     } catch (err) {
       console.warn(`[DB] MySQL connection attempt ${attempt}/${maxRetries} failed: ${err.message}`);
@@ -220,6 +219,20 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
         throw err;
       }
     }
+  }
+
+  // Fast-path: skip 175+ DDL/migration round-trips if this schema version is already initialized
+  const SCHEMA_INIT_VERSION = '2026-11-28-v2';
+  try {
+    const [[vRow]] = await pool.execute(
+      "SELECT setting_value FROM settings WHERE setting_key = 'schema_init_version' LIMIT 1"
+    );
+    if (vRow && vRow.setting_value === SCHEMA_INIT_VERSION) {
+      console.log(`[DB] Schema already initialized (${SCHEMA_INIT_VERSION}). Fast startup enabled.`);
+      return;
+    }
+  } catch (_) {
+    // settings table does not exist yet — run full initialization below
   }
 
   // Users
@@ -485,6 +498,21 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
     supplier_name  VARCHAR(255) NOT NULL,
     scanned_at     DATETIME DEFAULT CURRENT_TIMESTAMP,
     rgp_payload    TEXT NULL
+  )`);
+
+  // Unified Scan App Tracking Table (RGP, PO, Zip, Dori with updated_at)
+  await pool.execute(`CREATE TABLE IF NOT EXISTS scan_app (
+    id             INT PRIMARY KEY AUTO_INCREMENT,
+    reference_no   VARCHAR(150) NOT NULL,
+    module_type    VARCHAR(50) DEFAULT 'GENERAL',
+    scan_type      VARCHAR(100) NOT NULL,
+    person_name    VARCHAR(255) DEFAULT '',
+    material_name  VARCHAR(255) DEFAULT '',
+    quantity       DOUBLE DEFAULT 0,
+    supplier_name  VARCHAR(255) DEFAULT '',
+    status         VARCHAR(50) DEFAULT 'Scanned',
+    scanned_at     DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
   )`);
 
   // ZIP PO Orders Table
@@ -1211,6 +1239,13 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
     ]);
   } catch (_) { }
 
+  try {
+    await pool.execute(
+      "INSERT INTO settings (setting_key, setting_value) VALUES ('schema_init_version', ?) ON DUPLICATE KEY UPDATE setting_value = ?",
+      ['2026-11-28-v2', '2026-11-28-v2']
+    );
+  } catch (_) { }
+
   console.log('[DB] All tables and high-speed indexes ready.');
 }
 
@@ -1888,8 +1923,16 @@ export const updateUserOtp = async (email, otpCode, otpExpires) => {
 
 // ── Designs ───────────────────────────────────────────────────────────────────
 
-export const getAllDesigns = async () => {
-  const [rows] = await pool.execute('SELECT * FROM designs');
+export const getAllDesigns = async (options = {}) => {
+  const limit = parseInt(options?.limit, 10);
+  const offset = Math.max(0, parseInt(options?.offset, 10) || 0);
+  const cols = options?.summary
+    ? 'id, name, lotNo2, brand, category, designer, fabricType, targetSizes, colorCode, status, date, comments, section, season, style, tapeLace, bottomType, zip, sticker, collar, bone, fullBaju, totalCost, imageUrl, quantity, created_at, repeat_against'
+    : '*';
+  const sql = (!isNaN(limit) && limit > 0)
+    ? `SELECT ${cols} FROM designs ORDER BY created_at DESC, id DESC LIMIT ${Math.min(limit, 5000)} OFFSET ${offset}`
+    : `SELECT ${cols} FROM designs`;
+  const [rows] = await pool.execute(sql);
   return rows;
 };
 
@@ -2246,14 +2289,31 @@ export const updatePOCompletionStatus = async (poNumber) => {
   }
 };
 
-export const getAllPOs = async () => {
-  const [rows] = await pool.execute('SELECT * FROM purchase_orders ORDER BY date DESC');
+export const getAllPOs = async (options = {}) => {
+  const limit = parseInt(options?.limit, 10);
+  const offset = Math.max(0, parseInt(options?.offset, 10) || 0);
+  const poSql = (!isNaN(limit) && limit > 0)
+    ? `SELECT * FROM purchase_orders ORDER BY date DESC LIMIT ${Math.min(limit, 5000)} OFFSET ${offset}`
+    : 'SELECT * FROM purchase_orders ORDER BY date DESC';
+
+  const [[rows], capturesResult, scanRowsResult, scanAppRowsResult] = await Promise.all([
+    pool.execute(poSql),
+    pool.execute(
+      'SELECT poNumber, approvalStatus, SUM(pieces) as totalPieces, COUNT(*) as count FROM weight_capture WHERE poNumber IS NOT NULL AND poNumber != "" GROUP BY poNumber, approvalStatus'
+    ).catch(() => [[]]),
+    pool.execute(
+      `SELECT lot_number, scan_type, person_name, scanned_at
+       FROM scans
+       WHERE lot_number IS NOT NULL AND TRIM(lot_number) != ''
+       ORDER BY scanned_at ASC, id ASC`
+    ).catch(() => [[]]),
+    pool.execute('SELECT * FROM scan_app ORDER BY updated_at ASC, id ASC').catch(() => [[]])
+  ]);
+
   let captureMap = new Map();
   let scanMap = new Map();
   try {
-    const [captures] = await pool.execute(
-      'SELECT poNumber, approvalStatus, SUM(pieces) as totalPieces, COUNT(*) as count FROM weight_capture WHERE poNumber IS NOT NULL AND poNumber != "" GROUP BY poNumber, approvalStatus'
-    );
+    const [captures] = capturesResult;
     captures.forEach(c => {
       if (c.poNumber) {
         const raw = String(c.poNumber).trim().toLowerCase();
@@ -2275,19 +2335,30 @@ export const getAllPOs = async () => {
   } catch (_) { }
 
   try {
-    const [scanRows] = await pool.execute(
-      `SELECT lot_number, scan_type, person_name, scanned_at
-       FROM scans
-       WHERE lot_number IS NOT NULL AND TRIM(lot_number) != ''
-       ORDER BY scanned_at ASC, id ASC`
-    );
-    scanRows.forEach(sc => {
-      const rawRef = String(sc.lot_number || '').trim().toLowerCase();
+    const [scanRows] = scanRowsResult;
+    const [scanAppRows] = scanAppRowsResult;
+    const allScanInputs = [
+      ...(Array.isArray(scanRows) ? scanRows.map(sc => ({
+        ref: sc.lot_number,
+        st: sc.scan_type,
+        person: sc.person_name,
+        ts: sc.scanned_at
+      })) : []),
+      ...(Array.isArray(scanAppRows) ? scanAppRows.map(sa => ({
+        ref: sa.reference_no || sa.po_number || sa.lot_number || sa.rgp_no,
+        st: sa.scan_type || sa.stage,
+        person: sa.person_name || sa.scanned_by || sa.user_name,
+        ts: sa.updated_at || sa.scanned_at || sa.created_at
+      })) : [])
+    ];
+
+    allScanInputs.forEach(sc => {
+      const rawRef = String(sc.ref || '').trim().toLowerCase();
       if (!rawRef) return;
       const cleanRef = rawRef.replace(/^po-?/i, '');
-      const st = String(sc.scan_type || '').toLowerCase().trim();
-      const person = String(sc.person_name || '').trim();
-      const scannedAt = sc.scanned_at ? String(sc.scanned_at) : '';
+      const st = String(sc.st || '').toLowerCase().trim();
+      const person = String(sc.person || '').trim();
+      const scannedAt = sc.ts ? String(sc.ts) : '';
       if (!person) return;
 
       [rawRef, cleanRef, 'po-' + cleanRef].forEach(k => {
@@ -2599,6 +2670,14 @@ export const updatePOScans = async (idOrPo, scansPayload = {}) => {
          VALUES (?, ?, ?, 'PO Scan Update', 0, ?)`,
         [poRef, scanType, nextName, vendor]
       ).catch(() => { });
+      await recordScanAppEntry({
+        lot_number: poRef,
+        scan_type: scanType,
+        person_name: nextName,
+        material_name: 'PO Scan Update',
+        quantity: 0,
+        supplier_name: vendor
+      }).catch(() => { });
     }
   }
 
@@ -2728,15 +2807,26 @@ export const setSetting = async (key, value) => {
 
 // ── Issue Logs ────────────────────────────────────────────────────────────────
 
-export const getAllIssueLogs = async () => {
-  const [rows] = await pool.execute('SELECT * FROM issue_logs ORDER BY date DESC');
-  return rows.map(r => ({
-    ...r,
-    materials: r.materials ? JSON.parse(r.materials) : [],
-    isReissue: !!r.isReissue,
-    isReturn: !!r.isReturn,
-    remarks: r.remarks || ''
-  }));
+export const getAllIssueLogs = async (options = {}) => {
+  const limit = parseInt(options?.limit, 10);
+  const offset = Math.max(0, parseInt(options?.offset, 10) || 0);
+  const sql = (!isNaN(limit) && limit > 0)
+    ? `SELECT * FROM issue_logs ORDER BY date DESC LIMIT ${Math.min(limit, 5000)} OFFSET ${offset}`
+    : 'SELECT * FROM issue_logs ORDER BY date DESC';
+  const [rows] = await pool.execute(sql);
+  return rows.map(r => {
+    let mats = [];
+    if (r.materials) {
+      try { mats = typeof r.materials === 'string' ? JSON.parse(r.materials) : r.materials; } catch (_) { mats = []; }
+    }
+    return {
+      ...r,
+      materials: mats,
+      isReissue: !!r.isReissue,
+      isReturn: !!r.isReturn,
+      remarks: r.remarks || ''
+    };
+  });
 };
 
 export const createIssueLog = async (log) => {
@@ -3095,9 +3185,80 @@ export const getNextGeneralPoNumber = async () => {
   }
 };
 
+let scanAppTableEnsured = false;
+async function ensureScanAppTable() {
+  if (scanAppTableEnsured) return;
+  await pool.execute(`CREATE TABLE IF NOT EXISTS scan_app (
+    id             INT PRIMARY KEY AUTO_INCREMENT,
+    reference_no   VARCHAR(150) NOT NULL,
+    module_type    VARCHAR(50) DEFAULT 'GENERAL',
+    scan_type      VARCHAR(100) NOT NULL,
+    person_name    VARCHAR(255) DEFAULT '',
+    material_name  VARCHAR(255) DEFAULT '',
+    quantity       DOUBLE DEFAULT 0,
+    supplier_name  VARCHAR(255) DEFAULT '',
+    status         VARCHAR(50) DEFAULT 'Scanned',
+    scanned_at     DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+  )`).catch(() => { });
+  scanAppTableEnsured = true;
+}
+
+function detectScanModuleType(referenceNo, scanType, materialName) {
+  const ref = String(referenceNo || '').trim().toUpperCase();
+  const st = String(scanType || '').trim().toLowerCase();
+  const mat = String(materialName || '').trim().toLowerCase();
+  if (st.startsWith('rgp') || ref.startsWith('RGP-')) return 'RGP';
+  if (ref.startsWith('ZIP-PO-') || mat.includes('zip')) return 'ZIP';
+  if (ref.startsWith('DORI-PO-') || mat.includes('dori')) return 'DORI';
+  if (ref.startsWith('PO-') || st.includes('store')) return 'PO';
+  return 'GENERAL';
+}
+
+export const recordScanAppEntry = async (scan) => {
+  await ensureScanAppTable();
+  const refNo = String(scan.lot_number || '').trim() || 'N/A';
+  const scanType = String(scan.scan_type || '').trim() || 'unknown';
+  const personName = String(scan.person_name || '').trim();
+  const materialName = String(scan.material_name || '').trim();
+  const qty = Number(scan.quantity) || 0;
+  const supplierName = String(scan.supplier_name || '').trim();
+  const moduleType = detectScanModuleType(refNo, scanType, materialName);
+
+  const [existingRows] = await pool.execute(
+    'SELECT id FROM scan_app WHERE LOWER(TRIM(reference_no)) = LOWER(TRIM(?)) AND LOWER(TRIM(scan_type)) = LOWER(TRIM(?)) LIMIT 1',
+    [refNo, scanType]
+  );
+  if (existingRows && existingRows.length > 0) {
+    await pool.execute(
+      `UPDATE scan_app
+       SET module_type = ?, person_name = ?, material_name = ?, quantity = ?, supplier_name = ?, status = 'Updated', updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`,
+      [moduleType, personName, materialName, qty, supplierName, existingRows[0].id]
+    );
+  } else {
+    await pool.execute(
+      `INSERT INTO scan_app (reference_no, module_type, scan_type, person_name, material_name, quantity, supplier_name, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'Scanned')`,
+      [refNo, moduleType, scanType, personName, materialName, qty, supplierName]
+    );
+  }
+};
+
+export const getAllScanAppEntries = async (options = {}) => {
+  await ensureScanAppTable();
+  const limit = parseInt(options?.limit, 10);
+  const offset = Math.max(0, parseInt(options?.offset, 10) || 0);
+  const sql = (!isNaN(limit) && limit > 0)
+    ? `SELECT * FROM scan_app ORDER BY updated_at DESC, id DESC LIMIT ${Math.min(limit, 5000)} OFFSET ${offset}`
+    : 'SELECT * FROM scan_app ORDER BY updated_at DESC, id DESC';
+  const [rows] = await pool.execute(sql);
+  return rows;
+};
+
 // ── Scanner Log entries ───────────────────────────────────────────────────────
 export const createScanEntry = async (scan) => {
-  // 1. Always insert into scans table
+  // 1. Always insert into scans table & upsert scan_app table (RGP, PO, Zip, Dori)
   await pool.execute(
     `INSERT INTO scans (lot_number, scan_type, person_name, material_name, quantity, supplier_name, rgp_payload)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -3111,6 +3272,9 @@ export const createScanEntry = async (scan) => {
       scan.rgp_payload || null
     ]
   );
+  await recordScanAppEntry(scan).catch((err) => {
+    console.warn('[scan_app] Mirror warning:', err.message);
+  });
 
   // 2. Mirror scan data into doori + zip + purchase_orders tables based on scan_type
   // Match specific PO Number FIRST so multiple POs under the same lot track independently;
@@ -3288,8 +3452,65 @@ export const getZipByLotOrPo = async (query) => {
 };
 
 export const getAllScans = async () => {
-  const [rows] = await pool.execute('SELECT * FROM scans ORDER BY scanned_at DESC');
-  return rows;
+  await ensureScanAppTable();
+  const [[scanRows], [scanAppRows]] = await Promise.all([
+    pool.execute('SELECT * FROM scans ORDER BY scanned_at DESC, id DESC'),
+    pool.execute('SELECT * FROM scan_app ORDER BY updated_at DESC, id DESC').catch(() => [[]])
+  ]);
+
+  const appMap = new Map();
+  (Array.isArray(scanAppRows) ? scanAppRows : []).forEach(sa => {
+    const ref = String(sa.reference_no || sa.po_number || sa.lot_number || sa.rgp_no || '').trim();
+    const st = String(sa.scan_type || sa.stage || '').trim();
+    if (!ref) return;
+    const key = `${ref.toLowerCase()}::${st.toLowerCase()}`;
+    if (!appMap.has(key)) appMap.set(key, sa);
+  });
+
+  const seenKeys = new Set();
+  const merged = (Array.isArray(scanRows) ? scanRows : []).map(s => {
+    const ref = String(s.lot_number || '').trim();
+    const st = String(s.scan_type || '').trim();
+    const key = `${ref.toLowerCase()}::${st.toLowerCase()}`;
+    seenKeys.add(key);
+    const sa = appMap.get(key);
+    return {
+      ...s,
+      person_name: (sa?.person_name || sa?.scanned_by || s.person_name || ''),
+      material_name: (sa?.material_name || s.material_name || ''),
+      quantity: (sa?.quantity !== undefined && sa?.quantity !== null ? sa.quantity : s.quantity),
+      supplier_name: (sa?.supplier_name || s.supplier_name || ''),
+      updated_at: sa?.updated_at || s.scanned_at,
+      module_type: sa?.module_type || ''
+    };
+  });
+
+  // Include records inserted directly into scan_app by external scanner apps
+  appMap.forEach((sa, key) => {
+    if (!seenKeys.has(key)) {
+      const ref = String(sa.reference_no || sa.po_number || sa.lot_number || sa.rgp_no || '').trim();
+      const st = String(sa.scan_type || sa.stage || '').trim();
+      merged.push({
+        id: `scan_app_${sa.id}`,
+        lot_number: ref,
+        scan_type: st,
+        person_name: sa.person_name || sa.scanned_by || sa.user_name || '',
+        material_name: sa.material_name || '',
+        quantity: Number(sa.quantity) || 0,
+        supplier_name: sa.supplier_name || '',
+        scanned_at: sa.scanned_at || sa.updated_at || sa.created_at,
+        updated_at: sa.updated_at || sa.scanned_at || sa.created_at,
+        module_type: sa.module_type || ''
+      });
+    }
+  });
+
+  merged.sort((a, b) => {
+    const tB = new Date(b.updated_at || b.scanned_at || 0).getTime() || 0;
+    const tA = new Date(a.updated_at || a.scanned_at || 0).getTime() || 0;
+    return tB - tA;
+  });
+  return merged;
 };
 
 export const getAllCuttingHeaders = async () => {
