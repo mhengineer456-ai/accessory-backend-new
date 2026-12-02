@@ -222,7 +222,7 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
   }
 
   // Fast-path: skip 175+ DDL/migration round-trips if this schema version is already initialized
-  const SCHEMA_INIT_VERSION = '2026-11-28-v2';
+  const SCHEMA_INIT_VERSION = '2026-11-28-v3';
   try {
     const [[vRow]] = await pool.execute(
       "SELECT setting_value FROM settings WHERE setting_key = 'schema_init_version' LIMIT 1"
@@ -662,12 +662,24 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
     preparedBy           VARCHAR(255) DEFAULT '',
     authorizedBy         VARCHAR(255) DEFAULT '',
     remarks              TEXT,
-    entries              LONGTEXT,
-    status               VARCHAR(50) DEFAULT 'Dispatched',
-    createdAt            TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    entries                  LONGTEXT,
+    status                   VARCHAR(50) DEFAULT 'Dispatched',
+    material_out_scanned     VARCHAR(255) DEFAULT '',
+    material_out_scanned_at  VARCHAR(100) DEFAULT '',
+    material_return_scanned  VARCHAR(255) DEFAULT '',
+    material_return_scanned_at VARCHAR(100) DEFAULT '',
+    gate_entry_scanned       VARCHAR(255) DEFAULT '',
+    gate_entry_scanned_at    VARCHAR(100) DEFAULT '',
+    createdAt                TIMESTAMP DEFAULT CURRENT_TIMESTAMP
   )`);
   try { await pool.execute(`ALTER TABLE rgp ADD COLUMN entries LONGTEXT`); } catch (_) { }
   try { await pool.execute(`ALTER TABLE rgp ADD COLUMN status VARCHAR(50) DEFAULT 'Dispatched'`); } catch (_) { }
+  try { await pool.execute(`ALTER TABLE rgp ADD COLUMN material_out_scanned VARCHAR(255) DEFAULT ''`); } catch (_) { }
+  try { await pool.execute(`ALTER TABLE rgp ADD COLUMN material_out_scanned_at VARCHAR(100) DEFAULT ''`); } catch (_) { }
+  try { await pool.execute(`ALTER TABLE rgp ADD COLUMN material_return_scanned VARCHAR(255) DEFAULT ''`); } catch (_) { }
+  try { await pool.execute(`ALTER TABLE rgp ADD COLUMN material_return_scanned_at VARCHAR(100) DEFAULT ''`); } catch (_) { }
+  try { await pool.execute(`ALTER TABLE rgp ADD COLUMN gate_entry_scanned VARCHAR(255) DEFAULT ''`); } catch (_) { }
+  try { await pool.execute(`ALTER TABLE rgp ADD COLUMN gate_entry_scanned_at VARCHAR(100) DEFAULT ''`); } catch (_) { }
 
   // Old RGP (Historical Returnable Gate Pass Archive synced from Google Sheets)
   await pool.execute(`CREATE TABLE IF NOT EXISTS old_rgp (
@@ -1242,7 +1254,7 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
   try {
     await pool.execute(
       "INSERT INTO settings (setting_key, setting_value) VALUES ('schema_init_version', ?) ON DUPLICATE KEY UPDATE setting_value = ?",
-      ['2026-11-28-v2', '2026-11-28-v2']
+      ['2026-11-28-v3', '2026-11-28-v3']
     );
   } catch (_) { }
 
@@ -2307,7 +2319,7 @@ export const getAllPOs = async (options = {}) => {
        WHERE lot_number IS NOT NULL AND TRIM(lot_number) != ''
        ORDER BY scanned_at ASC, id ASC`
     ).catch(() => [[]]),
-    pool.execute('SELECT * FROM scan_app ORDER BY updated_at ASC, id ASC').catch(() => [[]])
+    pool.execute('SELECT * FROM scan_app').catch(() => [[]])
   ]);
 
   let captureMap = new Map();
@@ -2337,29 +2349,56 @@ export const getAllPOs = async (options = {}) => {
   try {
     const [scanRows] = scanRowsResult;
     const [scanAppRows] = scanAppRowsResult;
-    const allScanInputs = [
-      ...(Array.isArray(scanRows) ? scanRows.map(sc => ({
+    const allScanInputs = [];
+    (Array.isArray(scanRows) ? scanRows : []).forEach(sc => {
+      allScanInputs.push({
         ref: sc.lot_number,
         st: sc.scan_type,
         person: sc.person_name,
         ts: sc.scanned_at
-      })) : []),
-      ...(Array.isArray(scanAppRows) ? scanAppRows.map(sa => ({
-        ref: sa.reference_no || sa.po_number || sa.lot_number || sa.rgp_no,
-        st: sa.scan_type || sa.stage,
-        person: sa.person_name || sa.scanned_by || sa.user_name,
-        ts: sa.updated_at || sa.scanned_at || sa.created_at
-      })) : [])
-    ];
+      });
+    });
+    (Array.isArray(scanAppRows) ? scanAppRows : []).forEach(sa => {
+      const ref = sa.po_no || sa.po_number || sa.poNumber || sa.reference_no || sa.rgp_no || sa.rgpNo || sa.lot_number || sa.lotNo || '';
+      const ts = sa.received_time || sa.received_at || sa.updated_at || sa.update_at || sa.scanned_at || sa.created_at || '';
+      const person = sa.person_name || sa.scanned_by || sa.user_name || sa.supervisor_name || sa.closed_by || '';
+      const st = sa.scan_type || sa.stage || sa.current_stage || sa.status || '';
+      if (st || person) {
+        allScanInputs.push({ ref, st, person: person || 'Done', ts });
+      }
+      if (sa.gate_entry_scanned || sa.gate_scanned || sa.scanner_1_status === 'Done' || sa.scanner_1 === true || sa.scanner_1 === 1) {
+        allScanInputs.push({
+          ref,
+          st: 'gate_entry',
+          person: sa.gate_entry_person || sa.gate_person || (typeof sa.gate_scanned === 'string' && sa.gate_scanned.trim() ? sa.gate_scanned : '') || person || 'Done',
+          ts: sa.gate_entry_at || sa.gate_scanned_at || ts
+        });
+      }
+      if (sa.material_in_scanned || sa.material_out_scanned || sa.material_scanned || sa.scanner_2_status === 'Done' || sa.scanner_2 === true || sa.scanner_2 === 1) {
+        allScanInputs.push({
+          ref,
+          st: 'material_in',
+          person: sa.material_in_person || sa.material_person || (typeof sa.material_scanned === 'string' && sa.material_scanned.trim() ? sa.material_scanned : '') || person || 'Done',
+          ts: sa.material_in_at || sa.material_scanned_at || ts
+        });
+      }
+      if (sa.store_scanned || sa.supervisor_scanned || sa.scanner_3_status === 'Done' || sa.scanner_3 === true || sa.scanner_3 === 1) {
+        allScanInputs.push({
+          ref,
+          st: 'store_scan',
+          person: sa.store_person || sa.supervisor_name || sa.closed_by || (typeof sa.store_scanned === 'string' && sa.store_scanned.trim() ? sa.store_scanned : '') || person || 'Done',
+          ts: sa.store_at || sa.store_scanned_at || sa.closed_at || ts
+        });
+      }
+    });
 
     allScanInputs.forEach(sc => {
       const rawRef = String(sc.ref || '').trim().toLowerCase();
       if (!rawRef) return;
       const cleanRef = rawRef.replace(/^po-?/i, '');
       const st = String(sc.st || '').toLowerCase().trim();
-      const person = String(sc.person || '').trim();
+      const person = String(sc.person || '').trim() || 'Done';
       const scannedAt = sc.ts ? String(sc.ts) : '';
-      if (!person) return;
 
       [rawRef, cleanRef, 'po-' + cleanRef].forEach(k => {
         if (!scanMap.has(k)) {
@@ -2370,15 +2409,15 @@ export const getAllPOs = async (options = {}) => {
           });
         }
         const entry = scanMap.get(k);
-        if (st === 'gate_entry' || st === 'gate' || st === 'gate_in' || st === 'po_gate_in') {
+        if (st === 'gate_entry' || st === 'gate' || st === 'gate_in' || st === 'po_gate_in' || st.includes('gate_entry') || st.includes('gate entry') || st.includes('stage 1')) {
           entry.gate_scanned = person;
-          entry.gate_scanned_at = scannedAt;
-        } else if (st === 'material_in' || st === 'material_received' || st === 'receive' || st === 'po_received') {
+          entry.gate_scanned_at = scannedAt || entry.gate_scanned_at;
+        } else if (st === 'material_in' || st === 'material_received' || st === 'receive' || st === 'po_received' || st.includes('material_in') || st.includes('material received') || st.includes('stage 2')) {
           entry.material_scanned = person;
-          entry.material_scanned_at = scannedAt;
-        } else if (st === 'store_scan' || st === 'store' || st === 'store_entry' || st === 'store_scanner' || st === 'po_store_scanned') {
+          entry.material_scanned_at = scannedAt || entry.material_scanned_at;
+        } else if (st === 'store_scan' || st === 'store' || st === 'store_entry' || st === 'store_scanner' || st === 'po_store_scanned' || st.includes('store') || st.includes('supervisor') || st.includes('stage 3') || st.includes('stage 4') || st.includes('closed')) {
           entry.store_scanned = person;
-          entry.store_scanned_at = scannedAt;
+          entry.store_scanned_at = scannedAt || entry.store_scanned_at;
         }
       });
     });
@@ -3247,12 +3286,307 @@ export const recordScanAppEntry = async (scan) => {
 
 export const getAllScanAppEntries = async (options = {}) => {
   await ensureScanAppTable();
+  const [rawRows] = await pool.execute('SELECT * FROM scan_app');
+  let scanRows = [];
+  let rgpRows = [];
+  let poRows = [];
+  try {
+    const [s] = await pool.execute('SELECT id, lot_number, scan_type, person_name, material_name, quantity, supplier_name, scanned_at FROM scans ORDER BY scanned_at DESC LIMIT 1000');
+    scanRows = Array.isArray(s) ? s : [];
+  } catch (_) {}
+  try {
+    const [r] = await pool.execute('SELECT rgp_no, lot_number, material_name, total_qty, vendor_name, status, material_out_scanned, material_out_scanned_at, material_return_scanned, material_return_scanned_at, gate_entry_scanned, gate_entry_scanned_at, created_at FROM rgp ORDER BY id DESC LIMIT 500');
+    rgpRows = Array.isArray(r) ? r : [];
+  } catch (_) {}
+  try {
+    const [p] = await pool.execute('SELECT poNumber, vendorName, status, items, gate_scanned, gate_scanned_at, material_scanned, material_scanned_at, store_scanned, store_scanned_at, date FROM purchase_orders ORDER BY id DESC LIMIT 500');
+    poRows = Array.isArray(p) ? p : [];
+  } catch (_) {}
+
+  const getTs = (sa) => sa.received_time || sa.received_at || sa.updated_at || sa.update_at || sa.scanned_at || sa.created_at || sa.timestamp || null;
+  const pickLatestTs = (a, b) => {
+    const tA = new Date(a || 0).getTime() || 0;
+    const tB = new Date(b || 0).getTime() || 0;
+    return tB >= tA ? (b || a || null) : (a || b || null);
+  };
+
+  const classifyScanner = (scanType = '') => {
+    const t = String(scanType || '').trim().toLowerCase();
+    if (t.includes('gate_entry') || t === 'gate' || t.includes('gate entry') || t.includes('stage 1')) return 1;
+    if (t.includes('material_in') || t.includes('material_out') || t.includes('material_received') || t.includes('material') || t.includes('stage 2')) return 2;
+    if (t.includes('store') || t.includes('supervisor') || t.includes('rgp_return') || t.includes('return') || t.includes('supplier') || t.includes('stage 3') || t.includes('stage 4') || t.includes('closed')) return 3;
+    return 0;
+  };
+
+  const byRef = new Map();
+  const ensureEntry = (refNo, defaults = {}) => {
+    const cleanRef = String(refNo || '').trim();
+    if (!cleanRef) return null;
+    const key = cleanRef.toLowerCase();
+    if (!byRef.has(key)) {
+      byRef.set(key, {
+        id: defaults.id || cleanRef,
+        po_no: cleanRef,
+        reference_no: cleanRef,
+        module_type: defaults.module_type || (cleanRef.toUpperCase().startsWith('RGP-') ? 'RGP' : cleanRef.toUpperCase().startsWith('PO-') ? 'PO' : 'SCAN'),
+        material_name: defaults.material_name || '',
+        supplier_name: defaults.supplier_name || '',
+        quantity: Number(defaults.quantity) || 0,
+        received_quantity: Number(defaults.received_quantity) || 0,
+        person_name: defaults.person_name || '',
+        scan_type: defaults.scan_type || '',
+        scanner_1: { label: 'Gate Entry', done: false, person: '', time: null },
+        scanner_2: { label: 'Material In/Out', done: false, person: '', time: null },
+        scanner_3: { label: 'Store / Return', done: false, person: '', time: null },
+        received_status: 'Pending',
+        received_time: null,
+        updated_at: null,
+        scanned_at: null,
+        status: defaults.status || '',
+        source: defaults.source || 'scan_app',
+        raw_scans: []
+      });
+    }
+    return byRef.get(key);
+  };
+
+  const markScanner = (entry, slot, person, ts, rawLabel) => {
+    if (!entry || ![1, 2, 3].includes(slot)) return;
+    const key = `scanner_${slot}`;
+    entry[key].done = true;
+    if (person && !entry[key].person) entry[key].person = String(person).trim();
+    if (ts) entry[key].time = pickLatestTs(entry[key].time, ts);
+    if (ts) {
+      entry.updated_at = pickLatestTs(entry.updated_at, ts);
+      entry.received_time = pickLatestTs(entry.received_time, ts);
+      if (!entry.scanned_at) entry.scanned_at = ts;
+    }
+    if (person && !entry.person_name) entry.person_name = String(person).trim();
+    if (rawLabel) entry.scan_type = rawLabel;
+  };
+
+  // 1. Primary source: scan_app rows (supports single-row-per-PO with 3 scanner cols OR multi-row stage logs)
+  for (const sa of (Array.isArray(rawRows) ? rawRows : [])) {
+    const refNo = sa.po_no || sa.po_number || sa.poNumber || sa.reference_no || sa.rgp_no || sa.rgpNo || sa.lot_number || sa.lotNo || '';
+    const entry = ensureEntry(refNo, {
+      id: `app-${sa.id ?? refNo}`,
+      module_type: sa.module_type || '',
+      material_name: sa.material_name || '',
+      supplier_name: sa.supplier_name || '',
+      quantity: sa.quantity || sa.total_qty || 0,
+      received_quantity: sa.received_quantity || sa.received_qty || 0,
+      status: sa.status || sa.received_status || sa.partial_or_full || '',
+      source: 'scan_app'
+    });
+    if (!entry) continue;
+    const ts = getTs(sa);
+    const person = sa.person_name || sa.scanned_by || sa.user_name || sa.supervisor_name || sa.closed_by || '';
+    const st = sa.scan_type || sa.stage || sa.current_stage || sa.status || '';
+    if (sa.material_name && !entry.material_name) entry.material_name = sa.material_name;
+    if (sa.supplier_name && !entry.supplier_name) entry.supplier_name = sa.supplier_name;
+    if (Number(sa.quantity || sa.total_qty) > entry.quantity) entry.quantity = Number(sa.quantity || sa.total_qty);
+    if (Number(sa.received_quantity || sa.received_qty) > entry.received_quantity) entry.received_quantity = Number(sa.received_quantity || sa.received_qty);
+    if (sa.status || sa.received_status || sa.partial_or_full) entry.status = sa.received_status || sa.partial_or_full || sa.status;
+
+    const slot = classifyScanner(st);
+    if (slot) markScanner(entry, slot, person, ts, st);
+
+    // Direct multi-scanner columns if the external mobile app writes 1 row per PO
+    if (sa.gate_entry_scanned || sa.gate_scanned || sa.scanner_1_status === 'Done' || sa.scanner_1 === true || sa.scanner_1 === 1) {
+      markScanner(entry, 1, sa.gate_entry_person || sa.gate_person || person, sa.gate_entry_at || sa.gate_scanned_at || ts, 'gate_entry');
+    }
+    if (sa.material_in_scanned || sa.material_out_scanned || sa.material_scanned || sa.scanner_2_status === 'Done' || sa.scanner_2 === true || sa.scanner_2 === 1) {
+      markScanner(entry, 2, sa.material_in_person || sa.material_person || person, sa.material_in_at || sa.material_out_scanned_at || sa.material_scanned_at || ts, 'material_in');
+    }
+    if (sa.store_scanned || sa.supervisor_scanned || sa.material_return_scanned || sa.scanner_3_status === 'Done' || sa.scanner_3 === true || sa.scanner_3 === 1) {
+      markScanner(entry, 3, sa.store_person || sa.supervisor_name || sa.closed_by || person, sa.store_at || sa.material_return_scanned_at || sa.closed_at || ts, 'store_scan');
+    }
+
+    if (ts) {
+      entry.updated_at = pickLatestTs(entry.updated_at, ts);
+      entry.received_time = pickLatestTs(entry.received_time, ts);
+    }
+    entry.raw_scans.push({ scan_type: st || 'App Update', person_name: person, quantity: Number(sa.quantity) || 0, scanned_at: ts });
+  }
+
+  // 2. Merge scans table checkpoints so all 3 scanners are reflected per PO / RGP / Lot
+  for (const s of scanRows) {
+    const refNo = s.lot_number || '';
+    const entry = ensureEntry(refNo, {
+      id: `scan-${s.id}`,
+      material_name: s.material_name || '',
+      supplier_name: s.supplier_name || '',
+      quantity: s.quantity || 0,
+      source: 'scans'
+    });
+    if (!entry) continue;
+    if (s.material_name && !entry.material_name) entry.material_name = s.material_name;
+    if (s.supplier_name && !entry.supplier_name) entry.supplier_name = s.supplier_name;
+    if (Number(s.quantity) > entry.quantity) entry.quantity = Number(s.quantity);
+    if (Number(s.quantity) > entry.received_quantity && classifyScanner(s.scan_type) >= 2) {
+      entry.received_quantity = Number(s.quantity);
+    }
+    const slot = classifyScanner(s.scan_type);
+    if (slot) markScanner(entry, slot, s.person_name, s.scanned_at, s.scan_type);
+    entry.raw_scans.push({ scan_type: s.scan_type, person_name: s.person_name, quantity: Number(s.quantity) || 0, scanned_at: s.scanned_at });
+  }
+
+  // 3. Merge RGP 3-scanner columns
+  for (const r of rgpRows) {
+    const hasAnyScan = r.material_out_scanned || r.material_return_scanned || r.gate_entry_scanned || byRef.has(String(r.rgp_no || '').trim().toLowerCase());
+    if (!hasAnyScan) continue;
+    const entry = ensureEntry(r.rgp_no, {
+      id: `rgp-${r.rgp_no}`,
+      module_type: 'RGP',
+      material_name: r.material_name || '',
+      supplier_name: r.vendor_name || '',
+      quantity: r.total_qty || 0,
+      status: r.status || '',
+      source: 'rgp'
+    });
+    if (!entry) continue;
+    if (r.gate_entry_scanned) markScanner(entry, 1, entry.scanner_1.person || 'Gate', r.gate_entry_scanned_at || r.created_at, 'gate_entry');
+    if (r.material_out_scanned) markScanner(entry, 2, entry.scanner_2.person || 'Outward', r.material_out_scanned_at || r.created_at, 'rgp_entry');
+    if (r.material_return_scanned || String(r.status || '').toLowerCase() === 'returned') {
+      markScanner(entry, 3, entry.scanner_3.person || 'Returned', r.material_return_scanned_at || r.created_at, 'rgp_return');
+    }
+  }
+
+  // 4. Merge PO 3-scanner columns
+  for (const p of poRows) {
+    const poNum = p.poNumber || '';
+    const hasAnyScan = Boolean(
+      (p.gate_scanned && String(p.gate_scanned).trim()) ||
+      (p.material_scanned && String(p.material_scanned).trim()) ||
+      (p.store_scanned && String(p.store_scanned).trim()) ||
+      byRef.has(String(poNum).trim().toLowerCase())
+    );
+    if (!hasAnyScan) continue;
+    let items = [];
+    try {
+      items = p.items ? (typeof p.items === 'string' ? JSON.parse(p.items) : p.items) : [];
+    } catch (_) {}
+    const totalOrdered = Array.isArray(items) ? items.reduce((s, it) => s + (parseFloat(it?.qty || it?.quantity || 0) || 0), 0) : 0;
+    const entry = ensureEntry(poNum, {
+      id: `po-${poNum}`,
+      module_type: 'PO',
+      supplier_name: p.vendorName || '',
+      quantity: totalOrdered,
+      status: p.status || '',
+      source: 'purchase_orders'
+    });
+    if (!entry) continue;
+    if (totalOrdered > entry.quantity) entry.quantity = totalOrdered;
+    if (p.gate_scanned && String(p.gate_scanned).trim()) markScanner(entry, 1, p.gate_scanned, p.gate_scanned_at || p.date, 'gate_entry');
+    if (p.material_scanned && String(p.material_scanned).trim()) markScanner(entry, 2, p.material_scanned, p.material_scanned_at || p.date, 'material_in');
+    if (p.store_scanned && String(p.store_scanned).trim()) markScanner(entry, 3, p.store_scanned, p.store_scanned_at || p.date, 'store_scan');
+  }
+
+  // Compute Partial / Full Received status & Received Time
+  const rows = Array.from(byRef.values()).map(entry => {
+    const doneCount = [entry.scanner_1.done, entry.scanner_2.done, entry.scanner_3.done].filter(Boolean).length;
+    const statusLower = String(entry.status || '').toLowerCase();
+    let receivedStatus = 'Pending';
+    if (
+      statusLower.includes('full') ||
+      statusLower.includes('closed') ||
+      statusLower.includes('completed') ||
+      statusLower === 'returned' ||
+      doneCount === 3 ||
+      (entry.quantity > 0 && entry.received_quantity >= entry.quantity)
+    ) {
+      receivedStatus = 'Full Received';
+    } else if (
+      statusLower.includes('partial') ||
+      doneCount > 0 ||
+      entry.received_quantity > 0
+    ) {
+      receivedStatus = 'Partial';
+    }
+    const receivedTime = entry.scanner_3.time || entry.scanner_2.time || entry.received_time || entry.updated_at || entry.scanner_1.time || null;
+    return {
+      ...entry,
+      scanners_done: doneCount,
+      received_status: receivedStatus,
+      received_time: receivedTime,
+      updated_at: entry.updated_at || receivedTime
+    };
+  });
+
+  rows.sort((a, b) => {
+    const tB = new Date(b.received_time || b.updated_at || 0).getTime() || 0;
+    const tA = new Date(a.received_time || a.updated_at || 0).getTime() || 0;
+    return tB - tA;
+  });
+
   const limit = parseInt(options?.limit, 10);
   const offset = Math.max(0, parseInt(options?.offset, 10) || 0);
-  const sql = (!isNaN(limit) && limit > 0)
-    ? `SELECT * FROM scan_app ORDER BY updated_at DESC, id DESC LIMIT ${Math.min(limit, 5000)} OFFSET ${offset}`
-    : 'SELECT * FROM scan_app ORDER BY updated_at DESC, id DESC';
-  const [rows] = await pool.execute(sql);
+  if (!isNaN(limit) && limit > 0) {
+    return rows.slice(offset, offset + Math.min(limit, 5000));
+  }
+  return rows;
+};
+
+let scannerDetailsAppReady = false;
+export const ensureScannerDetailsAppTable = async () => {
+  if (scannerDetailsAppReady) return;
+  await pool.execute(`
+    CREATE TABLE IF NOT EXISTS scanner_details_app (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      po_no VARCHAR(150) DEFAULT '',
+      reference_no VARCHAR(150) DEFAULT '',
+      lot_number VARCHAR(150) DEFAULT '',
+      module_type VARCHAR(50) DEFAULT 'APP',
+      scan_type VARCHAR(100) DEFAULT '',
+      person_name VARCHAR(255) DEFAULT '',
+      material_name VARCHAR(255) DEFAULT '',
+      quantity DECIMAL(14,2) DEFAULT 0,
+      received_quantity DECIMAL(14,2) DEFAULT 0,
+      supplier_name VARCHAR(255) DEFAULT '',
+      scanner_1 VARCHAR(255) DEFAULT '',
+      scanner_2 VARCHAR(255) DEFAULT '',
+      scanner_3 VARCHAR(255) DEFAULT '',
+      received_status VARCHAR(100) DEFAULT '',
+      status VARCHAR(100) DEFAULT '',
+      remarks TEXT,
+      scanned_at TIMESTAMP NULL DEFAULT NULL,
+      received_time TIMESTAMP NULL DEFAULT NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    )
+  `);
+  scannerDetailsAppReady = true;
+};
+
+export const getAllScannerDetailsApp = async (options = {}) => {
+  try {
+    await ensureScannerDetailsAppTable();
+  } catch (err) {
+    console.warn('ensureScannerDetailsAppTable warning:', err.message);
+  }
+  let rawRows = [];
+  try {
+    const [rowsResult] = await pool.execute('SELECT * FROM scanner_details_app');
+    rawRows = Array.isArray(rowsResult) ? rowsResult : [];
+  } catch (err) {
+    if (err?.code === 'ER_NO_SUCH_TABLE') {
+      return [];
+    }
+    throw err;
+  }
+  const rows = [...rawRows];
+  const getRowTs = (r) =>
+    r.updated_at || r.update_at || r.received_time || r.received_at || r.scanned_at || r.created_at || r.timestamp || 0;
+  rows.sort((a, b) => {
+    const tB = new Date(getRowTs(b) || 0).getTime() || 0;
+    const tA = new Date(getRowTs(a) || 0).getTime() || 0;
+    return (tB - tA) || ((Number(b.id) || 0) - (Number(a.id) || 0));
+  });
+  const limit = parseInt(options?.limit, 10);
+  const offset = Math.max(0, parseInt(options?.offset, 10) || 0);
+  if (!isNaN(limit) && limit > 0) {
+    return rows.slice(offset, offset + Math.min(limit, 5000));
+  }
   return rows;
 };
 
@@ -3321,6 +3655,14 @@ export const createScanEntry = async (scan) => {
          gate_scanned_at = ?
        WHERE LOWER(TRIM(poNumber)) = LOWER(TRIM(?)) OR LOWER(TRIM(id)) = LOWER(TRIM(?))`,
       [scan.person_name, now, lotNo, lotNo]
+    ).catch(() => { });
+    // Update rgp gate_entry_scanned if lotNo matches an RGP number
+    await pool.execute(
+      `UPDATE rgp SET
+         gate_entry_scanned    = ?,
+         gate_entry_scanned_at = ?
+       WHERE LOWER(TRIM(rgpNo)) = LOWER(TRIM(?))`,
+      [scan.person_name, now, lotNo]
     ).catch(() => { });
 
   } else if (scan.scan_type === 'material_in') {
@@ -3411,16 +3753,16 @@ export const createScanEntry = async (scan) => {
       ).catch(() => { });
     }
   } else if (scan.scan_type === 'rgp_entry') {
-    // Outward gate pass issue
+    // Outward gate pass issue (Material Out)
     await pool.execute(
-      `UPDATE rgp SET status = 'Dispatched' WHERE LOWER(rgpNo) = LOWER(?)`,
-      [lotNo]
+      `UPDATE rgp SET status = 'Dispatched', material_out_scanned = ?, material_out_scanned_at = ? WHERE LOWER(TRIM(rgpNo)) = LOWER(?)`,
+      [scan.person_name || '', now, lotNo]
     ).catch(() => { });
   } else if (scan.scan_type === 'rgp_return') {
-    // Inward gate pass return
+    // Inward gate pass return (Material Return)
     await pool.execute(
-      `UPDATE rgp SET status = 'Returned' WHERE LOWER(rgpNo) = LOWER(?)`,
-      [lotNo]
+      `UPDATE rgp SET status = 'Returned', material_return_scanned = ?, material_return_scanned_at = ? WHERE LOWER(TRIM(rgpNo)) = LOWER(?)`,
+      [scan.person_name || '', now, lotNo]
     ).catch(() => { });
   }
 };
@@ -3455,13 +3797,20 @@ export const getAllScans = async () => {
   await ensureScanAppTable();
   const [[scanRows], [scanAppRows]] = await Promise.all([
     pool.execute('SELECT * FROM scans ORDER BY scanned_at DESC, id DESC'),
-    pool.execute('SELECT * FROM scan_app ORDER BY updated_at DESC, id DESC').catch(() => [[]])
+    pool.execute('SELECT * FROM scan_app').catch(() => [[]])
   ]);
 
+  const getAppTs = (sa) => sa?.updated_at || sa?.update_at || sa?.scanned_at || sa?.created_at || sa?.timestamp || null;
+  const sortedAppRows = (Array.isArray(scanAppRows) ? [...scanAppRows] : []).sort((a, b) => {
+    const tB = new Date(getAppTs(b) || 0).getTime() || 0;
+    const tA = new Date(getAppTs(a) || 0).getTime() || 0;
+    return tB - tA;
+  });
+
   const appMap = new Map();
-  (Array.isArray(scanAppRows) ? scanAppRows : []).forEach(sa => {
-    const ref = String(sa.reference_no || sa.po_number || sa.lot_number || sa.rgp_no || '').trim();
-    const st = String(sa.scan_type || sa.stage || '').trim();
+  sortedAppRows.forEach(sa => {
+    const ref = String(sa.reference_no || sa.rgp_no || sa.rgpNo || sa.po_number || sa.poNumber || sa.lot_number || sa.lotNo || '').trim();
+    const st = String(sa.scan_type || sa.stage || sa.current_stage || sa.status || '').trim();
     if (!ref) return;
     const key = `${ref.toLowerCase()}::${st.toLowerCase()}`;
     if (!appMap.has(key)) appMap.set(key, sa);
@@ -3476,11 +3825,11 @@ export const getAllScans = async () => {
     const sa = appMap.get(key);
     return {
       ...s,
-      person_name: (sa?.person_name || sa?.scanned_by || s.person_name || ''),
+      person_name: (sa?.person_name || sa?.scanned_by || sa?.user_name || s.person_name || ''),
       material_name: (sa?.material_name || s.material_name || ''),
       quantity: (sa?.quantity !== undefined && sa?.quantity !== null ? sa.quantity : s.quantity),
       supplier_name: (sa?.supplier_name || s.supplier_name || ''),
-      updated_at: sa?.updated_at || s.scanned_at,
+      updated_at: getAppTs(sa) || s.scanned_at,
       module_type: sa?.module_type || ''
     };
   });
@@ -3490,16 +3839,17 @@ export const getAllScans = async () => {
     if (!seenKeys.has(key)) {
       const ref = String(sa.reference_no || sa.po_number || sa.lot_number || sa.rgp_no || '').trim();
       const st = String(sa.scan_type || sa.stage || '').trim();
+      const ts = getAppTs(sa);
       merged.push({
-        id: `scan_app_${sa.id}`,
+        id: `scan_app_${sa.id ?? key}`,
         lot_number: ref,
         scan_type: st,
         person_name: sa.person_name || sa.scanned_by || sa.user_name || '',
         material_name: sa.material_name || '',
         quantity: Number(sa.quantity) || 0,
         supplier_name: sa.supplier_name || '',
-        scanned_at: sa.scanned_at || sa.updated_at || sa.created_at,
-        updated_at: sa.updated_at || sa.scanned_at || sa.created_at,
+        scanned_at: sa.scanned_at || ts,
+        updated_at: ts,
         module_type: sa.module_type || ''
       });
     }

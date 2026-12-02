@@ -150,6 +150,22 @@ export const initConeTables = async () => {
     try {
       await pool.execute(`ALTER TABLE issue_cone ADD COLUMN meter VARCHAR(50) DEFAULT ''`);
     } catch (_) { }
+    try {
+      await pool.execute(`ALTER TABLE issue_cone ADD COLUMN person_id VARCHAR(50) DEFAULT ''`);
+    } catch (_) { }
+
+    // Table 3b: cone_employees (Unique automatic Person/Employee ID per receiver_name)
+    await pool.execute(`
+      CREATE TABLE IF NOT EXISTS cone_employees (
+        id          INT AUTO_INCREMENT PRIMARY KEY,
+        person_id   VARCHAR(50) UNIQUE NOT NULL,
+        person_name VARCHAR(255) NOT NULL,
+        person_key  VARCHAR(255) UNIQUE NOT NULL,
+        created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_ce_pid (person_id),
+        INDEX idx_ce_key (person_key)
+      )
+    `);
 
     // Table 4: material_detail_cone (Live Aggregated Stock Ledger)
     await pool.execute(`
@@ -635,6 +651,50 @@ export const getConeAddHistorySql = async ({ search = '', supplier = '', locatio
 };
 
 /**
+ * Get or atomically create a unique Employee/Person ID (e.g. EMP-0001) for a receiver name
+ */
+export const getOrCreateConePersonId = async (connOrPool, personName) => {
+  const cleanName = String(personName || '').trim();
+  if (!cleanName) return '';
+  const personKey = cleanName.toUpperCase();
+
+  const [empRows] = await connOrPool.execute(
+    'SELECT person_id FROM cone_employees WHERE person_key = ? LIMIT 1',
+    [personKey]
+  );
+  if (empRows && empRows.length > 0 && empRows[0].person_id) {
+    return empRows[0].person_id;
+  }
+
+  try {
+    const [legacyRows] = await connOrPool.execute(
+      "SELECT person_id FROM issue_cone WHERE UPPER(TRIM(receiver_name)) = ? AND person_id IS NOT NULL AND person_id != '' LIMIT 1",
+      [personKey]
+    );
+    if (legacyRows && legacyRows.length > 0 && legacyRows[0].person_id) {
+      const existingPid = legacyRows[0].person_id;
+      await connOrPool.execute(
+        'INSERT IGNORE INTO cone_employees (person_id, person_name, person_key) VALUES (?, ?, ?)',
+        [existingPid, cleanName, personKey]
+      );
+      return existingPid;
+    }
+  } catch (_) { }
+
+  const seq = await getNextConeSequence(connOrPool, 'cone_person_id');
+  const newPid = `EMP-${String(seq).padStart(4, '0')}`;
+  await connOrPool.execute(
+    'INSERT IGNORE INTO cone_employees (person_id, person_name, person_key) VALUES (?, ?, ?)',
+    [newPid, cleanName, personKey]
+  );
+  const [finalRows] = await connOrPool.execute(
+    'SELECT person_id FROM cone_employees WHERE person_key = ? LIMIT 1',
+    [personKey]
+  );
+  return finalRows?.[0]?.person_id || newPid;
+};
+
+/**
  * Issue Cone Material
  * Validates available stock using row locking (FOR UPDATE).
  * Automatically reduces available stock and increments total_issued_pcs.
@@ -690,16 +750,17 @@ export const issueConeMaterialSql = async ({
     const available = parseFloat(stockRows[0].available_cone_pcs) || 0;
     // NOTE: In Yarn module only, negative stock is explicitly permitted (e.g. issuing when stock is 0 leads to negative stock)
 
-    // 2. Generate unique Issue Number atomically (e.g. ISCN00001)
+    // 2. Generate unique Issue Number atomically (e.g. ISCN00001) & unique Person ID (e.g. EMP-0001)
     const seqVal = await getNextConeSequence(connection, 'cone_issue_no');
     const issueNo = `ISCN${String(seqVal).padStart(5, '0')}`;
+    const personId = await getOrCreateConePersonId(connection, receiver_name);
     const issueDate = new Date();
 
     // 3. Insert into issue_cone
     const [res] = await connection.execute(
       `INSERT INTO issue_cone
-       (issue_no, issue_date, cone_item_code, issue_cone_pcs, meter, receiver_name, issue_name, department_location, material_cone_detail, remarks, created_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (issue_no, issue_date, cone_item_code, issue_cone_pcs, meter, receiver_name, person_id, issue_name, department_location, material_cone_detail, remarks, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         issueNo,
         issueDate,
@@ -707,6 +768,7 @@ export const issueConeMaterialSql = async ({
         qty,
         String(meter || '').trim(),
         String(receiver_name).trim(),
+        personId,
         String(issue_name).trim(),
         String(department_location || '').trim(),
         finalSupervisor,
@@ -734,6 +796,7 @@ export const issueConeMaterialSql = async ({
       issue_cone_pcs: qty,
       meter: String(meter || '').trim(),
       receiver_name: String(receiver_name).trim(),
+      person_id: personId,
       issue_name: String(issue_name).trim(),
       supervisor_name: finalSupervisor,
       material_cone_detail: finalSupervisor,
@@ -764,6 +827,7 @@ export const getConeIssuesSql = async ({ search = '', receiver = '', date = '' }
       i.issue_cone_pcs,
       i.meter,
       i.receiver_name,
+      COALESCE(NULLIF(i.person_id, ''), ce.person_id, '') as person_id,
       i.issue_name,
       i.department_location,
       i.material_cone_detail,
@@ -776,6 +840,7 @@ export const getConeIssuesSql = async ({ search = '', receiver = '', date = '' }
     FROM issue_cone i
     LEFT JOIN cone_materials m ON i.cone_item_code = m.cone_item_code
     LEFT JOIN cone_item_codes cic ON i.cone_item_code = cic.cone_item_code
+    LEFT JOIN cone_employees ce ON UPPER(TRIM(i.receiver_name)) = ce.person_key
     LEFT JOIN cone_return r ON i.issue_no = r.issue_no
     WHERE 1=1
   `;
@@ -783,8 +848,8 @@ export const getConeIssuesSql = async ({ search = '', receiver = '', date = '' }
 
   if (search && search.trim()) {
     const s = `%${search.trim()}%`;
-    query += ` AND (i.issue_no LIKE ? OR i.cone_item_code LIKE ? OR m.cone_material_name LIKE ? OR i.receiver_name LIKE ? OR i.issue_name LIKE ? OR i.material_cone_detail LIKE ?)`;
-    params.push(s, s, s, s, s, s);
+    query += ` AND (i.issue_no LIKE ? OR i.cone_item_code LIKE ? OR m.cone_material_name LIKE ? OR i.receiver_name LIKE ? OR i.person_id LIKE ? OR i.issue_name LIKE ? OR i.material_cone_detail LIKE ?)`;
+    params.push(s, s, s, s, s, s, s);
   }
   if (receiver && receiver.trim()) {
     query += ` AND i.receiver_name = ?`;
@@ -794,7 +859,37 @@ export const getConeIssuesSql = async ({ search = '', receiver = '', date = '' }
   query += ` GROUP BY i.id ORDER BY i.issue_date DESC, i.id DESC`;
 
   const [rows] = await pool.execute(query, params);
-  return rows || [];
+  const resultRows = rows || [];
+
+  // Lazily assign & persist unique person_id for any legacy issue_cone rows missing one
+  const missingNames = new Set();
+  resultRows.forEach(r => {
+    if (!r.person_id && r.receiver_name && String(r.receiver_name).trim()) {
+      missingNames.add(String(r.receiver_name).trim());
+    }
+  });
+  if (missingNames.size > 0) {
+    const assignedMap = new Map();
+    for (const name of missingNames) {
+      try {
+        const pid = await getOrCreateConePersonId(pool, name);
+        if (pid) {
+          assignedMap.set(name.toUpperCase(), pid);
+          await pool.execute(
+            "UPDATE issue_cone SET person_id = ? WHERE UPPER(TRIM(receiver_name)) = ? AND (person_id IS NULL OR person_id = '')",
+            [pid, name.toUpperCase()]
+          ).catch(() => { });
+        }
+      } catch (_) { }
+    }
+    resultRows.forEach(r => {
+      if (!r.person_id && r.receiver_name) {
+        r.person_id = assignedMap.get(String(r.receiver_name).trim().toUpperCase()) || '';
+      }
+    });
+  }
+
+  return resultRows;
 };
 
 /**

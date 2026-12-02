@@ -49,6 +49,7 @@ import {
   createScanEntry,
   getAllScans,
   getAllScanAppEntries,
+  getAllScannerDetailsApp,
   getAllCuttingHeaders,
   getSearchableDesigns,
   getSearchableCuttingHeaders,
@@ -4522,12 +4523,36 @@ app.get('/api/scan-app', async (req, res) => {
       limit: isNaN(limit) ? undefined : limit,
       offset
     });
-    await setCachedAsync(cacheKey, entries, 15000);
+    await setCachedAsync(cacheKey, entries, 3000);
     res.setHeader('X-Cache', 'MISS');
     res.status(200).json(entries);
   } catch (err) {
     console.error('API GET /api/scan-app error:', err.message);
     res.status(500).json({ error: 'Failed to retrieve scan_app entries.' });
+  }
+});
+
+// GET all rows from scanner_details_app table
+app.get('/api/scanner-details-app', async (req, res) => {
+  try {
+    const limit = parseInt(req.query.limit, 10);
+    const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
+    const cacheKey = `scanner_details_app_${isNaN(limit) ? 'all' : limit}_${offset}`;
+    const cached = await getCachedAsync(cacheKey);
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
+      return res.status(200).json(cached);
+    }
+    const entries = await getAllScannerDetailsApp({
+      limit: isNaN(limit) ? undefined : limit,
+      offset
+    });
+    await setCachedAsync(cacheKey, entries, 3000);
+    res.setHeader('X-Cache', 'MISS');
+    res.status(200).json(entries);
+  } catch (err) {
+    console.error('API GET /api/scanner-details-app error:', err.message);
+    res.status(500).json({ error: `Failed to retrieve scanner_details_app entries: ${err.message}` });
   }
 });
 
