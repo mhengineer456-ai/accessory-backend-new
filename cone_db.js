@@ -5,7 +5,7 @@ import pool from './db.js';
  * STRICT: NO demo data, NO default materials, NO fake records are inserted.
  */
 export const initConeTables = async () => {
-  const CONE_SCHEMA_VERSION = '2026-11-28-v1';
+  const CONE_SCHEMA_VERSION = '2026-12-02-v2';
   try {
     try {
       const [[vRow]] = await pool.execute(
@@ -650,10 +650,34 @@ export const getConeAddHistorySql = async ({ search = '', supplier = '', locatio
   return rows || [];
 };
 
+let coneEmployeesReady = false;
+export const ensureConeEmployeesTable = async () => {
+  if (coneEmployeesReady) return;
+  await pool.execute(`
+    CREATE TABLE IF NOT EXISTS cone_employees (
+      id          INT AUTO_INCREMENT PRIMARY KEY,
+      person_id   VARCHAR(50) UNIQUE NOT NULL,
+      person_name VARCHAR(255) NOT NULL,
+      person_key  VARCHAR(255) UNIQUE NOT NULL,
+      created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_ce_pid (person_id),
+      INDEX idx_ce_key (person_key)
+    )
+  `);
+  try {
+    await pool.execute(`ALTER TABLE issue_cone ADD COLUMN person_id VARCHAR(50) DEFAULT ''`);
+  } catch (_) { }
+  await pool.execute(
+    "INSERT INTO cone_sequences (name, current_val) VALUES ('cone_person_id', 0) ON DUPLICATE KEY UPDATE current_val = current_val"
+  );
+  coneEmployeesReady = true;
+};
+
 /**
  * Get or atomically create a unique Employee/Person ID (e.g. EMP-0001) for a receiver name
  */
 export const getOrCreateConePersonId = async (connOrPool, personName) => {
+  await ensureConeEmployeesTable();
   const cleanName = String(personName || '').trim();
   if (!cleanName) return '';
   const personKey = cleanName.toUpperCase();
@@ -814,6 +838,7 @@ export const issueConeMaterialSql = async ({
  * Fetch all issue records with joined material name and calculated return status
  */
 export const getConeIssuesSql = async ({ search = '', receiver = '', date = '' } = {}) => {
+  await ensureConeEmployeesTable();
   let query = `
     SELECT 
       i.id,
@@ -827,7 +852,7 @@ export const getConeIssuesSql = async ({ search = '', receiver = '', date = '' }
       i.issue_cone_pcs,
       i.meter,
       i.receiver_name,
-      COALESCE(NULLIF(i.person_id, ''), ce.person_id, '') as person_id,
+      COALESCE(NULLIF(i.person_id, ''), MAX(ce.person_id), '') as person_id,
       i.issue_name,
       i.department_location,
       i.material_cone_detail,
