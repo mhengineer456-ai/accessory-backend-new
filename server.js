@@ -77,6 +77,7 @@ import {
   clearAllWarehouseLocations,
   bulkSaveWarehouseLocations,
   checkInwardEligibility,
+  checkLotPoEligibility,
   approveInwardCapture,
   rejectInwardCapture,
   getAcceptedOrders,
@@ -90,6 +91,7 @@ import {
   createElasticIssue,
   getAllElasticIssues,
   deleteElasticIssue,
+  commitIssueTransaction,
   getItemCodesSql,
   addItemCodeSql,
   updateItemCodeSql,
@@ -3698,10 +3700,32 @@ app.post('/api/old-zip/sync', async (req, res) => {
   }
 });
 
+// GET check if a Lot is eligible for another PO (1st PO free; subsequent POs require po_lot_approval)
+app.get('/api/pos/lot-eligibility', async (req, res) => {
+  try {
+    const lotNo = req.query.lotNo || req.query.lot || '';
+    const result = await checkLotPoEligibility(lotNo);
+    res.status(200).json(result);
+  } catch (err) {
+    console.error('API GET /api/pos/lot-eligibility error:', err.message);
+    res.status(500).json({ error: 'Failed to check lot PO eligibility.' });
+  }
+});
+
 // POST create new purchase order
 app.post('/api/pos', async (req, res) => {
   try {
     const po = req.body;
+    if (po && po.lotNo && String(po.lotNo).trim()) {
+      const elig = await checkLotPoEligibility(po.lotNo);
+      if (!elig.isAllowed) {
+        return res.status(403).json({
+          error: `PO already generated for Lot #${elig.lotNo} (${elig.existingPoNumbers.join(', ')}). Approval is required before creating another PO for this lot.`,
+          requiresApproval: true,
+          eligibility: elig
+        });
+      }
+    }
     const savedPo = await createPO(po);
     invalidateCacheAsync('pos_');
     res.status(201).json({ message: 'Purchase order saved.', po: savedPo });
@@ -3987,13 +4011,42 @@ app.post('/api/issue-logs', async (req, res) => {
   }
 });
 
+// POST atomic issue transaction (material stock deduction + dedicated issue table + issue_logs)
+app.post('/api/issues/commit', async (req, res) => {
+  try {
+    const result = await commitIssueTransaction(req.body || {});
+    invalidateCache('materials_');
+    invalidateCacheAsync('issue_logs_');
+    invalidateCacheAsync('elastic_issues_');
+    invalidateCacheAsync('extra_issues_');
+    invalidateCacheAsync('bone_issues_');
+    res.status(201).json({
+      ok: true,
+      syncStatus: 'confirmed',
+      message: 'Issue transaction committed to database successfully.',
+      ...result
+    });
+  } catch (err) {
+    console.error('API POST /api/issues/commit transaction error:', err.message);
+    res.status(500).json({ ok: false, error: err.message || 'Database issue transaction failed.' });
+  }
+});
+
 // ── Extra Material Issues Dedicated Table Routes ───────────────────────────
 
-// GET all extra material issue records (with optional ?lotId=)
+// GET all extra material issue records (with optional ?lotId= & 30s cache)
 app.get('/api/extra-material-issues', async (req, res) => {
   try {
     const lotId = req.query.lotId || null;
+    const cacheKey = `extra_issues_${lotId ? String(lotId).trim().toLowerCase() : 'all'}`;
+    const cached = await getCachedAsync(cacheKey);
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
+      return res.status(200).json(cached);
+    }
     const records = await getAllExtraMaterialIssues(lotId);
+    await setCachedAsync(cacheKey, records, 30000);
+    res.setHeader('X-Cache', 'MISS');
     res.status(200).json(records);
   } catch (err) {
     console.error('API GET /api/extra-material-issues error:', err.message);
@@ -4005,7 +4058,8 @@ app.get('/api/extra-material-issues', async (req, res) => {
 app.post('/api/extra-material-issues', async (req, res) => {
   try {
     const result = await createExtraMaterialIssue(req.body);
-    res.status(201).json({ message: 'Extra material issue record(s) saved to database table.', ...result });
+    invalidateCacheAsync('extra_issues_');
+    res.status(201).json({ ok: true, syncStatus: 'confirmed', message: 'Extra material issue record(s) saved to database table.', ...result });
   } catch (err) {
     console.error('API POST /api/extra-material-issues error:', err.message);
     res.status(500).json({ error: 'Failed to save extra material issue record.' });
@@ -4016,6 +4070,7 @@ app.post('/api/extra-material-issues', async (req, res) => {
 app.delete('/api/extra-material-issues/:id', async (req, res) => {
   try {
     await deleteExtraMaterialIssue(req.params.id);
+    invalidateCacheAsync('extra_issues_');
     res.status(200).json({ message: 'Extra material issue record deleted.' });
   } catch (err) {
     console.error('API DELETE /api/extra-material-issues/:id error:', err.message);
@@ -4025,11 +4080,19 @@ app.delete('/api/extra-material-issues/:id', async (req, res) => {
 
 // ── Dedicated Bone Issue Table Routes ──────────────────────────────────────────
 
-// GET all bone issues from dedicated table (optional ?lotNo=)
+// GET all bone issues from dedicated table (optional ?lotNo= & 30s cache)
 app.get('/api/bone-issues', async (req, res) => {
   try {
     const lotNo = req.query.lotNo || req.query.lotId || null;
+    const cacheKey = `bone_issues_${lotNo ? String(lotNo).trim().toLowerCase() : 'all'}`;
+    const cached = await getCachedAsync(cacheKey);
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
+      return res.status(200).json(cached);
+    }
     const records = await getAllBoneIssues(lotNo);
+    await setCachedAsync(cacheKey, records, 30000);
+    res.setHeader('X-Cache', 'MISS');
     res.status(200).json(records);
   } catch (err) {
     console.error('API GET /api/bone-issues error:', err.message);
@@ -4041,7 +4104,8 @@ app.get('/api/bone-issues', async (req, res) => {
 app.post('/api/bone-issues', async (req, res) => {
   try {
     const record = await createBoneIssue(req.body);
-    res.status(201).json({ message: 'Bone issue saved successfully to database table.', data: record });
+    invalidateCacheAsync('bone_issues_');
+    res.status(201).json({ ok: true, syncStatus: 'confirmed', message: 'Bone issue saved successfully to database table.', data: record });
   } catch (err) {
     console.error('API POST /api/bone-issues error:', err.message);
     res.status(500).json({ error: err.message || 'Failed to save bone issue record.' });
@@ -4052,6 +4116,7 @@ app.post('/api/bone-issues', async (req, res) => {
 app.delete('/api/bone-issues/:id', async (req, res) => {
   try {
     await deleteBoneIssue(req.params.id);
+    invalidateCacheAsync('bone_issues_');
     res.status(200).json({ message: 'Bone issue deleted from database table.' });
   } catch (err) {
     console.error('API DELETE /api/bone-issues error:', err.message);
@@ -4269,11 +4334,19 @@ app.get('/api/elastic/calculate', async (req, res) => {
   }
 });
 
-// GET all elastic issues from dedicated table (optional ?lotNo=)
+// GET all elastic issues from dedicated table (optional ?lotNo= & 30s cache)
 app.get('/api/elastic-issues', async (req, res) => {
   try {
     const lotNo = req.query.lotNo || req.query.lotId || null;
+    const cacheKey = `elastic_issues_${lotNo ? String(lotNo).trim().toLowerCase() : 'all'}`;
+    const cached = await getCachedAsync(cacheKey);
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
+      return res.status(200).json(cached);
+    }
     const records = await getAllElasticIssues(lotNo);
+    await setCachedAsync(cacheKey, records, 30000);
+    res.setHeader('X-Cache', 'MISS');
     res.status(200).json(records);
   } catch (err) {
     console.error('API GET /api/elastic-issues error:', err.message);
@@ -4285,7 +4358,8 @@ app.get('/api/elastic-issues', async (req, res) => {
 app.post('/api/elastic-issues', async (req, res) => {
   try {
     const record = await createElasticIssue(req.body);
-    res.status(201).json({ message: 'Elastic issue saved successfully to database table.', data: record });
+    invalidateCacheAsync('elastic_issues_');
+    res.status(201).json({ ok: true, syncStatus: 'confirmed', message: 'Elastic issue saved successfully to database table.', data: record });
   } catch (err) {
     console.error('API POST /api/elastic-issues error:', err.message);
     res.status(500).json({ error: err.message || 'Failed to save elastic issue record.' });
@@ -4296,6 +4370,7 @@ app.post('/api/elastic-issues', async (req, res) => {
 app.delete('/api/elastic-issues/:id', async (req, res) => {
   try {
     await deleteElasticIssue(req.params.id);
+    invalidateCacheAsync('elastic_issues_');
     res.status(200).json({ message: 'Elastic issue deleted from database table.' });
   } catch (err) {
     console.error('API DELETE /api/elastic-issues error:', err.message);

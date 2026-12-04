@@ -951,22 +951,16 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
     total_tape_mtr     DECIMAL(12, 4) DEFAULT 0,
     supervisor_name    VARCHAR(255) DEFAULT '',
     remarks       TEXT,
+    multiplier    VARCHAR(100) DEFAULT '',
+    multiplier_op VARCHAR(50) DEFAULT 'multiply',
+    other_items   LONGTEXT,
     payload       LONGTEXT,
     created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
   )`);
   try { await pool.execute(`CREATE INDEX idx_elastic_issue_lot ON elastic_issue (lot_no)`); } catch (_) { }
   try { await pool.execute(`CREATE INDEX idx_elastic_issue_date ON elastic_issue (issue_date)`); } catch (_) { }
-  try { await pool.execute(`ALTER TABLE elastic_issue ADD COLUMN IF NOT EXISTS unit_type VARCHAR(50) DEFAULT 'inch'`); } catch (_) { }
-  try { await pool.execute(`ALTER TABLE elastic_issue ADD COLUMN IF NOT EXISTS elastic_size_input DECIMAL(10,4) DEFAULT 0`); } catch (_) { }
-  try { await pool.execute(`ALTER TABLE elastic_issue ADD COLUMN IF NOT EXISTS elastic_per_pc_mtr DECIMAL(10,4) DEFAULT 0`); } catch (_) { }
-  try { await pool.execute(`ALTER TABLE elastic_issue ADD COLUMN IF NOT EXISTS total_elastic_mtr DECIMAL(12,4) DEFAULT 0`); } catch (_) { }
-  try { await pool.execute(`ALTER TABLE elastic_issue ADD COLUMN IF NOT EXISTS tape_per_pc_mtr DECIMAL(10,4) DEFAULT 0`); } catch (_) { }
-  try { await pool.execute(`ALTER TABLE elastic_issue ADD COLUMN IF NOT EXISTS total_tape_mtr DECIMAL(12,4) DEFAULT 0`); } catch (_) { }
-  try { await pool.execute(`ALTER TABLE elastic_issue ADD COLUMN IF NOT EXISTS supervisor_name VARCHAR(255) DEFAULT ''`); } catch (_) { }
-  try { await pool.execute(`ALTER TABLE elastic_issue ADD COLUMN IF NOT EXISTS multiplier VARCHAR(100) DEFAULT ''`); } catch (_) { }
-  try { await pool.execute(`ALTER TABLE elastic_issue ADD COLUMN IF NOT EXISTS multiplier_op VARCHAR(50) DEFAULT 'multiply'`); } catch (_) { }
-  try { await pool.execute(`ALTER TABLE elastic_issue ADD COLUMN IF NOT EXISTS other_items LONGTEXT`); } catch (_) { }
+  await ensureElasticIssueColumns();
   try { await pool.execute(`INSERT IGNORE INTO settings (setting_key, setting_value) VALUES ('elastic_issue_counter', '0')`); } catch (_) { }
 
   // High-performance database query indexes
@@ -2479,6 +2473,65 @@ export const getAllPOs = async (options = {}) => {
   });
 };
 
+export const checkLotPoEligibility = async (lotNo) => {
+  const cleanLot = String(lotNo || '').trim().replace(/^(lot\s*#?|#)/i, '').trim();
+  if (!cleanLot) {
+    return {
+      lotNo: '',
+      existingPoCount: 0,
+      existingPoNumbers: [],
+      approvedCount: 0,
+      allowedCount: 1,
+      isAllowed: true,
+      needsApproval: false,
+      latestApproved: null,
+      latestPending: null
+    };
+  }
+  const lowerLot = cleanLot.toLowerCase();
+  const [poRows] = await pool.execute(
+    `SELECT poNumber, date, status, vendorName, lotNo, designName
+     FROM purchase_orders
+     WHERE LOWER(REPLACE(REPLACE(TRIM(COALESCE(lotNo, '')), 'lot #', ''), '#', '')) = ?
+        OR LOWER(TRIM(COALESCE(lotNo, ''))) = ?
+        OR LOWER(REPLACE(REPLACE(TRIM(COALESCE(designName, '')), 'lot #', ''), '#', '')) = ?
+     ORDER BY date DESC`,
+    [lowerLot, lowerLot, lowerLot]
+  );
+  const existingPOs = Array.isArray(poRows) ? poRows : [];
+  const existingPoNumbers = existingPOs.map(p => p.poNumber).filter(Boolean);
+
+  const [arRows] = await pool.execute(
+    `SELECT id, status, requesterName, requesterRole, personName, reason, date, resolvedDate
+     FROM approval_requests
+     WHERE type = 'po_lot_approval'
+       AND LOWER(REPLACE(REPLACE(TRIM(COALESCE(lotId, '')), 'lot #', ''), '#', '')) = ?
+     ORDER BY date DESC`,
+    [lowerLot]
+  );
+  const requests = Array.isArray(arRows) ? arRows : [];
+  const approvedList = requests.filter(r => String(r.status || '').toLowerCase() === 'approved');
+  const pendingList = requests.filter(r => String(r.status || '').toLowerCase() === 'pending');
+
+  const existingPoCount = existingPOs.length;
+  const approvedCount = approvedList.length;
+  const allowedCount = 1 + approvedCount;
+  const isAllowed = existingPoCount < allowedCount;
+  const needsApproval = !isAllowed;
+
+  return {
+    lotNo: cleanLot,
+    existingPoCount,
+    existingPoNumbers,
+    approvedCount,
+    allowedCount,
+    isAllowed,
+    needsApproval,
+    latestApproved: approvedList[0] || null,
+    latestPending: pendingList[0] || null
+  };
+};
+
 export const getAcceptedOrders = async () => {
   const all = await getAllPOs();
   let captures = [];
@@ -2868,10 +2921,10 @@ export const getAllIssueLogs = async (options = {}) => {
   });
 };
 
-export const createIssueLog = async (log) => {
+export const createIssueLog = async (log, dbConn = pool) => {
   const materialsJson = log.materials ? JSON.stringify(log.materials) : '[]';
   try {
-    await pool.execute(
+    await dbConn.execute(
       `INSERT INTO issue_logs (id,lotId,isReissue,isReturn,category,volume,personName,receiverName,receiverDept,date,materials,remarks)
        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
        ON DUPLICATE KEY UPDATE lotId=VALUES(lotId), date=VALUES(date), personName=VALUES(personName), receiverName=VALUES(receiverName), receiverDept=VALUES(receiverDept), materials=VALUES(materials), remarks=VALUES(remarks)`,
@@ -2879,7 +2932,7 @@ export const createIssueLog = async (log) => {
       log.category || '', log.volume || 0, log.personName || '', log.receiverName || '', log.receiverDept || '', log.date || '', materialsJson, log.remarks || '']
     );
   } catch (err) {
-    await pool.execute(
+    await dbConn.execute(
       `INSERT INTO issue_logs (id,lotId,isReissue,isReturn,category,volume,personName,receiverName,receiverDept,date,materials)
        VALUES (?,?,?,?,?,?,?,?,?,?,?)
        ON DUPLICATE KEY UPDATE lotId=VALUES(lotId), date=VALUES(date), personName=VALUES(personName), receiverName=VALUES(receiverName), receiverDept=VALUES(receiverDept), materials=VALUES(materials)`,
@@ -4992,7 +5045,7 @@ export const getMaterialTraceability = async (query = '', itemCode = '', id = ''
 
 // ── Extra Material Issues Operations ──────────────────────────────────────────
 
-export const createExtraMaterialIssue = async (data) => {
+export const createExtraMaterialIssue = async (data, dbConn = pool) => {
   const voucherId = data.voucherId || data.voucher_id || `EMI-${Date.now().toString().slice(-6)}`;
   const lotId = String(data.lotId || data.lot_id || '').trim();
   const style = data.style || '';
@@ -5028,7 +5081,7 @@ export const createExtraMaterialIssue = async (data) => {
     const remarks = it.remarks || it.extraRemarks || it.extra_remarks || '';
     const exceedsLimit = (it.exceedsLimit || it.exceeds_limit || extraPercentage > 1.0) ? 1 : 0;
 
-    const [res] = await pool.execute(
+    const [res] = await dbConn.execute(
       `INSERT INTO extra_material_issues (
         voucher_id, lot_id, style, brand, category, season, pieces,
         issuer_name, receiver_name, receiver_dept,
@@ -5085,9 +5138,9 @@ export const deleteExtraMaterialIssue = async (id) => {
 
 // ── Bone Issue Operations (Dedicated Table) ──────────────────────────────────
 
-export const createBoneIssue = async (data) => {
+export const createBoneIssue = async (data, dbConn = pool) => {
   const slipNo = (data.slipNo || data.slip_no || '').trim();
-  const lotNo = String(data.lotNo || data.lot_no || '').trim();
+  const lotNo = String(data.lotNo || data.lot_no || (slipNo.toLowerCase().includes('-w/o-') || data.isWithoutLot ? 'W/O LOT' : '')).trim();
   const rolls = Math.max(1, parseInt(data.rolls, 10) || 1);
   const issuerName = (data.issuerName || data.issuer_name || '').trim();
   const receiverName = (data.receiverName || data.receiver_name || '').trim();
@@ -5106,7 +5159,7 @@ export const createBoneIssue = async (data) => {
     throw new Error('slipNo and lotNo are required for Bone Issue.');
   }
 
-  const [result] = await pool.execute(
+  const [result] = await dbConn.execute(
     `INSERT INTO bone_issue (
       slip_no, lot_no, rolls, issuer_name, receiver_name, issue_date,
       style, brand, garment_type, fabric, quantity, shade, size, remarks, payload
@@ -5203,9 +5256,42 @@ export const deleteBoneIssue = async (idOrSlipNo) => {
 };
 
 // ── Elastic Issue DB Operations ─────────────────────────────────────────────
-export const createElasticIssue = async (data) => {
-  const slipNo = data.slipNo || data.slip_no || '';
-  const lotNo = data.lotNo || data.lot_no || '';
+let elasticColumnsEnsured = false;
+
+export const ensureElasticIssueColumns = async (force = false) => {
+  if (elasticColumnsEnsured && !force) return;
+  const cols = [
+    "unit_type VARCHAR(50) DEFAULT 'inch'",
+    'elastic_size_input DECIMAL(10,4) DEFAULT 0',
+    'elastic_per_pc_mtr DECIMAL(10,4) DEFAULT 0',
+    'total_elastic_mtr DECIMAL(12,4) DEFAULT 0',
+    'tape_per_pc_mtr DECIMAL(10,4) DEFAULT 0',
+    'total_tape_mtr DECIMAL(12,4) DEFAULT 0',
+    "supervisor_name VARCHAR(255) DEFAULT ''",
+    "multiplier VARCHAR(100) DEFAULT ''",
+    "multiplier_op VARCHAR(50) DEFAULT 'multiply'",
+    'other_items LONGTEXT'
+  ];
+  for (const def of cols) {
+    try {
+      await pool.execute(`ALTER TABLE elastic_issue ADD COLUMN ${def}`);
+    } catch (err) {
+      if (err?.code === 'ER_DUP_FIELDNAME' || err?.errno === 1060) {
+        continue;
+      }
+      elasticColumnsEnsured = false;
+      throw err;
+    }
+  }
+  elasticColumnsEnsured = true;
+};
+
+export const createElasticIssue = async (data, dbConn = pool) => {
+  if (dbConn === pool) {
+    await ensureElasticIssueColumns();
+  }
+  const slipNo = String(data.slipNo || data.slip_no || '').trim();
+  const lotNo = String(data.lotNo || data.lot_no || (slipNo.toLowerCase().includes('-w/o-') || data.isWithoutLot ? 'W/O LOT' : '')).trim();
   const rolls = parseInt(data.rolls || 1, 10);
   const issuerName = data.issuerName || data.issuer_name || '';
   const receiverName = data.receiverName || data.receiver_name || '';
@@ -5264,7 +5350,7 @@ export const createElasticIssue = async (data) => {
     throw new Error('slipNo and lotNo are required for Elastic Issue.');
   }
 
-  const [result] = await pool.execute(
+  const [result] = await dbConn.execute(
     `INSERT INTO elastic_issue (
       slip_no, lot_no, rolls, issuer_name, receiver_name, supervisor_name, issue_date,
       style, brand, garment_type, fabric, quantity, shade, size, elastic_width,
@@ -5334,6 +5420,74 @@ export const createElasticIssue = async (data) => {
     multiplier_op: multiplierOp,
     otherItems: data.otherItems || []
   };
+};
+
+// ── Unified Atomic Issue Transaction (Stock + Dedicated Table + Issue Log) ───
+export const commitIssueTransaction = async (data = {}) => {
+  if (data.elasticIssue) {
+    await ensureElasticIssueColumns();
+  }
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+
+    // 1. Atomic stock deduction / updates on materials table
+    const deductions = Array.isArray(data.materialDeductions)
+      ? data.materialDeductions
+      : (Array.isArray(data.materialUpdates) ? data.materialUpdates : []);
+
+    for (const item of deductions) {
+      if (!item || !item.id) continue;
+      if (item.deductQty !== undefined && item.deductQty !== null && Number(item.deductQty) > 0) {
+        await conn.execute(
+          'UPDATE materials SET stock = GREATEST(0, ROUND(COALESCE(stock, 0) - ?, 2)) WHERE id = ?',
+          [Number(item.deductQty), String(item.id)]
+        );
+      } else if (item.stock !== undefined && item.stock !== null && !isNaN(Number(item.stock))) {
+        await conn.execute(
+          'UPDATE materials SET stock = GREATEST(0, ROUND(?, 2)) WHERE id = ?',
+          [Number(item.stock), String(item.id)]
+        );
+      }
+    }
+
+    // 2. Insert dedicated table records if provided
+    let elasticRes = null;
+    if (data.elasticIssue) {
+      elasticRes = await createElasticIssue(data.elasticIssue, conn);
+    }
+
+    let boneRes = null;
+    if (data.boneIssue) {
+      boneRes = await createBoneIssue(data.boneIssue, conn);
+    }
+
+    let extraRes = null;
+    if (data.extraMaterialIssue) {
+      extraRes = await createExtraMaterialIssue(data.extraMaterialIssue, conn);
+    }
+
+    // 3. Insert main issue_logs audit record if provided
+    if (data.issueLog && data.issueLog.id) {
+      await createIssueLog(data.issueLog, conn);
+    }
+
+    await conn.commit();
+    return {
+      ok: true,
+      syncStatus: 'confirmed',
+      savedAt: new Date().toISOString(),
+      id: data.issueLog?.id || elasticRes?.slipNo || boneRes?.slipNo || extraRes?.voucherId || null,
+      elasticIssue: elasticRes,
+      boneIssue: boneRes,
+      extraMaterialIssue: extraRes
+    };
+  } catch (err) {
+    try { await conn.rollback(); } catch (_) { /* ignore rollback error */ }
+    throw err;
+  } finally {
+    conn.release();
+  }
 };
 
 export const getAllElasticIssues = async (lotNo = null) => {
