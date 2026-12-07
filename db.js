@@ -1068,6 +1068,7 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
   try { await pool.execute(`ALTER TABLE purchase_orders ADD COLUMN material_scanned_at VARCHAR(100) DEFAULT ''`); } catch (_) { }
   try { await pool.execute(`ALTER TABLE purchase_orders ADD COLUMN store_scanned VARCHAR(255) DEFAULT ''`); } catch (_) { }
   try { await pool.execute(`ALTER TABLE purchase_orders ADD COLUMN store_scanned_at VARCHAR(100) DEFAULT ''`); } catch (_) { }
+  try { await pool.execute(`ALTER TABLE purchase_orders ADD COLUMN lotNo VARCHAR(255) DEFAULT ''`); } catch (_) { }
   try { await pool.execute(`ALTER TABLE rgp ADD COLUMN cancellation_reason VARCHAR(255) DEFAULT ''`); } catch (_) { }
   try { await pool.execute(`ALTER TABLE rgp ADD COLUMN cancelled_by VARCHAR(255) DEFAULT ''`); } catch (_) { }
   try { await pool.execute(`ALTER TABLE rgp ADD COLUMN cancelled_at DATETIME NULL`); } catch (_) { }
@@ -2473,62 +2474,299 @@ export const getAllPOs = async (options = {}) => {
   });
 };
 
-export const checkLotPoEligibility = async (lotNo) => {
+const normalizePoLotToken = (val) =>
+  String(val || '')
+    .trim()
+    .replace(/^(lot\s*#?|#)/i, '')
+    .trim()
+    .toLowerCase();
+
+const normalizePoMaterialToken = (val) =>
+  String(val || '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+
+const splitPoLotTokens = (val) =>
+  String(val || '')
+    .split(',')
+    .map(normalizePoLotToken)
+    .filter(Boolean);
+
+const loadPoLotMaterialEntries = async () => {
+  const [poRows] = await pool.execute(
+    `SELECT * FROM purchase_orders WHERE LOWER(COALESCE(status, '')) != 'cancelled' ORDER BY date DESC`
+  );
+  let designRows = [];
+  try {
+    const [dRows] = await pool.execute('SELECT id, name, lotNo2 FROM designs');
+    designRows = Array.isArray(dRows) ? dRows : [];
+  } catch (_) {
+    designRows = [];
+  }
+
+  const designNameToLot = new Map();
+  designRows.forEach(d => {
+    const dId = normalizePoLotToken(d.id);
+    const dName = normalizePoMaterialToken(d.name);
+    if (dName && dId) designNameToLot.set(dName, dId);
+    const dLot2 = normalizePoLotToken(d.lotNo2);
+    if (dName && dLot2 && !designNameToLot.has(dName)) designNameToLot.set(dName, dLot2);
+  });
+
+  const entries = [];
+  (Array.isArray(poRows) ? poRows : []).forEach(po => {
+    const poNum = String(po.poNumber || '').trim();
+    if (!poNum) return;
+
+    const headerLots = new Set();
+    splitPoLotTokens(po.lotNo).forEach(t => headerLots.add(t));
+    const rawDesignName = String(po.designName || '').trim();
+    if (/^(lot\s*#?|#)/i.test(rawDesignName) || /^\d+[a-z0-9-]*$/i.test(rawDesignName)) {
+      splitPoLotTokens(rawDesignName).forEach(t => headerLots.add(t));
+    }
+    const mappedDesignLot = designNameToLot.get(normalizePoMaterialToken(rawDesignName));
+    if (mappedDesignLot) headerLots.add(mappedDesignLot);
+
+    let items = [];
+    try {
+      items = po.items ? (typeof po.items === 'string' ? JSON.parse(po.items) : po.items) : [];
+    } catch (_) {
+      items = [];
+    }
+
+    (Array.isArray(items) ? items : []).forEach(itm => {
+      const rawDesc = String(itm?.name || itm?.description || itm?.item || '').trim();
+      const normDesc = normalizePoMaterialToken(rawDesc);
+      const rawItemCat = String(itm?.department || itm?.dept || '').trim();
+      const normItemCat = normalizePoMaterialToken(rawItemCat);
+      if (!normDesc && !normItemCat) return;
+      const itemLots = splitPoLotTokens(itm?.lotNo || itm?.lotNumber || '');
+      const effectiveLots = itemLots.length > 0 ? itemLots : Array.from(headerLots);
+      effectiveLots.forEach(lotKey => {
+        if (!lotKey) return;
+        entries.push({
+          lotKey,
+          normMat: normDesc,
+          normItemCat,
+          materialName: rawDesc || rawItemCat,
+          itemCategory: rawItemCat,
+          poNumber: poNum,
+          vendorName: po.vendorName || '',
+          date: po.date || '',
+          status: po.status || ''
+        });
+      });
+    });
+  });
+
+  return entries;
+};
+
+const loadPoLotApprovalEntries = async () => {
+  try {
+    const [rows] = await pool.execute(
+      `SELECT id, status, requesterName, requesterRole, personName, date, lotId, materialId, materialName, reason, items
+       FROM approval_requests
+       WHERE type = 'po_lot_approval' AND status IN ('approved', 'pending')
+       ORDER BY id DESC`
+    );
+    return (rows || []).map(r => {
+      const lotKey = String(r.lotId || '').trim().replace(/^(lot\s*#?|#)/i, '').trim().toLowerCase();
+      const normMat = normalizePoMaterialToken(r.materialName || '');
+      let parsedItems = [];
+      try {
+        parsedItems = r.items ? (typeof r.items === 'string' ? JSON.parse(r.items) : r.items) : [];
+      } catch (_) {
+        parsedItems = [];
+      }
+      return {
+        id: r.id,
+        status: String(r.status || '').toLowerCase(),
+        lotKey,
+        normMat,
+        requesterName: r.requesterName || '',
+        requesterRole: r.requesterRole || '',
+        personName: r.personName || '',
+        date: r.date || '',
+        materialId: r.materialId || '',
+        materialName: r.materialName || '',
+        reason: r.reason || '',
+        items: Array.isArray(parsedItems) ? parsedItems : []
+      };
+    });
+  } catch (_) {
+    return [];
+  }
+};
+
+export const checkLotPoEligibility = async (lotNo, materialName = '', options = {}) => {
   const cleanLot = String(lotNo || '').trim().replace(/^(lot\s*#?|#)/i, '').trim();
+  const cleanMat = String(materialName || '').trim().replace(/\s+/g, ' ');
+  const excludePoNorm = String(options?.excludePoNumber || '').trim().toLowerCase();
+
   if (!cleanLot) {
     return {
       lotNo: '',
+      materialName: cleanMat,
+      alreadyCreated: false,
       existingPoCount: 0,
       existingPoNumbers: [],
-      approvedCount: 0,
-      allowedCount: 1,
+      lotCreatedMaterials: [],
+      matchingEntries: [],
       isAllowed: true,
-      needsApproval: false,
-      latestApproved: null,
-      latestPending: null
+      needsApproval: false
     };
   }
+
   const lowerLot = cleanLot.toLowerCase();
-  const [poRows] = await pool.execute(
-    `SELECT poNumber, date, status, vendorName, lotNo, designName
-     FROM purchase_orders
-     WHERE LOWER(REPLACE(REPLACE(TRIM(COALESCE(lotNo, '')), 'lot #', ''), '#', '')) = ?
-        OR LOWER(TRIM(COALESCE(lotNo, ''))) = ?
-        OR LOWER(REPLACE(REPLACE(TRIM(COALESCE(designName, '')), 'lot #', ''), '#', '')) = ?
-     ORDER BY date DESC`,
-    [lowerLot, lowerLot, lowerLot]
-  );
-  const existingPOs = Array.isArray(poRows) ? poRows : [];
-  const existingPoNumbers = existingPOs.map(p => p.poNumber).filter(Boolean);
+  const lowerMat = cleanMat.toLowerCase();
+  const entries = await loadPoLotMaterialEntries();
 
-  const [arRows] = await pool.execute(
-    `SELECT id, status, requesterName, requesterRole, personName, reason, date, resolvedDate
-     FROM approval_requests
-     WHERE type = 'po_lot_approval'
-       AND LOWER(REPLACE(REPLACE(TRIM(COALESCE(lotId, '')), 'lot #', ''), '#', '')) = ?
-     ORDER BY date DESC`,
-    [lowerLot]
+  const lotEntries = entries.filter(e =>
+    e.lotKey === lowerLot && (!excludePoNorm || e.poNumber.toLowerCase() !== excludePoNorm)
   );
-  const requests = Array.isArray(arRows) ? arRows : [];
-  const approvedList = requests.filter(r => String(r.status || '').toLowerCase() === 'approved');
-  const pendingList = requests.filter(r => String(r.status || '').toLowerCase() === 'pending');
+  const lotPoNumbers = Array.from(new Set(lotEntries.map(e => e.poNumber).filter(Boolean)));
+  const lotCreatedMaterials = [];
+  const seenPair = new Set();
+  lotEntries.forEach(e => {
+    const key = `${e.poNumber.toLowerCase()}||${e.normItemCat}||${e.normMat}`;
+    if (seenPair.has(key)) return;
+    seenPair.add(key);
+    lotCreatedMaterials.push({
+      poNumber: e.poNumber,
+      materialName: e.itemCategory && e.materialName && e.itemCategory.toLowerCase() !== e.materialName.toLowerCase()
+        ? `${e.itemCategory} (${e.materialName})`
+        : (e.materialName || e.itemCategory),
+      itemCategory: e.itemCategory || '',
+      vendorName: e.vendorName,
+      date: e.date,
+      status: e.status
+    });
+  });
 
-  const existingPoCount = existingPOs.length;
-  const approvedCount = approvedList.length;
-  const allowedCount = 1 + approvedCount;
-  const isAllowed = existingPoCount < allowedCount;
-  const needsApproval = !isAllowed;
+  if (lowerMat) {
+    const normTargetMat = normalizePoMaterialToken(cleanMat);
+    const matched = lotEntries.filter(e =>
+      (e.normMat && e.normMat === lowerMat) ||
+      (e.normItemCat && e.normItemCat === lowerMat) ||
+      (normTargetMat && ((e.normMat && e.normMat === normTargetMat) || (e.normItemCat && e.normItemCat === normTargetMat)))
+    );
+    const matchedPoNumbers = Array.from(new Set(matched.map(e => e.poNumber).filter(Boolean)));
+    const hasDuplicatePo = matchedPoNumbers.length > 0;
+
+    const approvalEntries = await loadPoLotApprovalEntries();
+    const matchingApprovals = approvalEntries.filter(a =>
+      a.lotKey === lowerLot &&
+      (a.normMat === normTargetMat || a.normMat === lowerMat)
+    );
+    const approvedEntry = matchingApprovals.find(a => a.status === 'approved');
+    const pendingEntry = matchingApprovals.find(a => a.status === 'pending');
+
+    const alreadyCreated = hasDuplicatePo && !approvedEntry;
+    return {
+      lotNo: cleanLot,
+      materialName: cleanMat,
+      alreadyCreated,
+      approvedOverride: Boolean(hasDuplicatePo && approvedEntry),
+      approvalStatus: approvedEntry ? 'approved' : (pendingEntry ? 'pending' : null),
+      pendingApprovalRequest: pendingEntry || null,
+      existingPoCount: matchedPoNumbers.length,
+      existingPoNumbers: matchedPoNumbers,
+      lotExistingPoCount: lotPoNumbers.length,
+      lotExistingPoNumbers: lotPoNumbers,
+      lotCreatedMaterials,
+      matchingEntries: matched,
+      isAllowed: !alreadyCreated,
+      needsApproval: alreadyCreated
+    };
+  }
 
   return {
     lotNo: cleanLot,
-    existingPoCount,
-    existingPoNumbers,
-    approvedCount,
-    allowedCount,
-    isAllowed,
-    needsApproval,
-    latestApproved: approvedList[0] || null,
-    latestPending: pendingList[0] || null
+    materialName: '',
+    alreadyCreated: false,
+    existingPoCount: lotPoNumbers.length,
+    existingPoNumbers: lotPoNumbers,
+    lotExistingPoCount: lotPoNumbers.length,
+    lotExistingPoNumbers: lotPoNumbers,
+    lotCreatedMaterials,
+    matchingEntries: [],
+    isAllowed: true,
+    needsApproval: false
+  };
+};
+
+export const checkPoItemsEligibility = async (po) => {
+  if (!po) return { isAllowed: true, duplicates: [] };
+  const poNumNorm = String(po.poNumber || '').trim().toLowerCase();
+  const headerLots = new Set([
+    ...splitPoLotTokens(po.lotNo || ''),
+    ...(String(po.designName || '').match(/^(?:lot\s*#?|#)/i) ? splitPoLotTokens(po.designName) : [])
+  ]);
+
+  let items = [];
+  try {
+    items = po.items ? (typeof po.items === 'string' ? JSON.parse(po.items) : po.items) : [];
+  } catch (_) {
+    items = [];
+  }
+
+  const pairsToCheck = [];
+  const seenLocal = new Set();
+  (Array.isArray(items) ? items : []).forEach(itm => {
+    const rawDesc = String(itm?.name || itm?.description || itm?.item || '').trim();
+    const normDesc = normalizePoMaterialToken(rawDesc);
+    const rawItemCat = String(itm?.department || itm?.dept || '').trim();
+    const normItemCat = normalizePoMaterialToken(rawItemCat);
+    if (!normDesc && !normItemCat) return;
+    const itemLots = splitPoLotTokens(itm?.lotNo || itm?.lotNumber || '');
+    const effLots = itemLots.length > 0 ? itemLots : Array.from(headerLots);
+    effLots.forEach(lotKey => {
+      if (!lotKey) return;
+      const key = `${lotKey}||${normItemCat}||${normDesc}`;
+      if (seenLocal.has(key)) return;
+      seenLocal.add(key);
+      pairsToCheck.push({ lotKey, normDesc, normItemCat, label: rawItemCat || rawDesc });
+    });
+  });
+
+  if (pairsToCheck.length === 0) return { isAllowed: true, duplicates: [] };
+
+  const entries = await loadPoLotMaterialEntries();
+  const approvalEntries = await loadPoLotApprovalEntries();
+  const approvedOverrides = approvalEntries.filter(a => a.status === 'approved');
+  const duplicates = [];
+  pairsToCheck.forEach(pair => {
+    const hasApprovedOverride = approvedOverrides.some(a =>
+      a.lotKey === pair.lotKey &&
+      (
+        (pair.normItemCat && a.normMat === pair.normItemCat) ||
+        (pair.normDesc && a.normMat === pair.normDesc)
+      )
+    );
+    if (hasApprovedOverride) return;
+
+    const matches = entries.filter(e =>
+      e.lotKey === pair.lotKey &&
+      (!poNumNorm || e.poNumber.toLowerCase() !== poNumNorm) &&
+      (
+        (pair.normItemCat && e.normItemCat && e.normItemCat === pair.normItemCat) ||
+        (pair.normDesc && e.normDesc && e.normDesc === pair.normDesc)
+      )
+    );
+    if (matches.length > 0) {
+      duplicates.push({
+        lotNo: pair.lotKey,
+        materialName: pair.label,
+        existingPoNumbers: Array.from(new Set(matches.map(m => m.poNumber)))
+      });
+    }
+  });
+
+  return {
+    isAllowed: duplicates.length === 0,
+    duplicates
   };
 };
 
@@ -2598,18 +2836,20 @@ export const createPO = async (po) => {
   }
 
   const supName = (po.supervisorName || po.supervisor || po.Supervisor || po.supervisor_name || '').trim();
+  const cleanLotNo = String(po.lotNo || '').trim();
 
   try {
     await pool.execute(
       `INSERT INTO purchase_orders
-        (id,poNumber,vendorName,designName,designCategory,
+        (id,poNumber,vendorName,designName,designCategory,lotNo,
          items,subtotal,taxRate,tax,total,date,deliveryDate,status,
          requisitionRaisedBy,preparedBy,approvedBy,remarks,supervisorName)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
        ON DUPLICATE KEY UPDATE
          vendorName = VALUES(vendorName),
          designName = VALUES(designName),
          designCategory = VALUES(designCategory),
+         lotNo = VALUES(lotNo),
          items = VALUES(items),
          subtotal = VALUES(subtotal),
          taxRate = VALUES(taxRate),
@@ -2624,7 +2864,7 @@ export const createPO = async (po) => {
          remarks = VALUES(remarks),
          supervisorName = VALUES(supervisorName)`,
       [finalId, cleanPo, po.vendorName || '',
-        po.designName || '', po.designCategory || '', itemsJson,
+        po.designName || '', po.designCategory || '', cleanLotNo, itemsJson,
         po.subtotal || 0, po.taxRate || 18, po.tax || 0, po.total || 0,
         po.date || '', po.deliveryDate || '', po.status || 'Draft',
         po.requisitionRaisedBy || '', po.preparedBy || '', po.approvedBy || '',

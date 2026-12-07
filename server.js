@@ -78,6 +78,7 @@ import {
   bulkSaveWarehouseLocations,
   checkInwardEligibility,
   checkLotPoEligibility,
+  checkPoItemsEligibility,
   approveInwardCapture,
   rejectInwardCapture,
   getAcceptedOrders,
@@ -3700,11 +3701,13 @@ app.post('/api/old-zip/sync', async (req, res) => {
   }
 });
 
-// GET check if a Lot is eligible for another PO (1st PO free; subsequent POs require po_lot_approval)
+// GET check if a Lot + Material combination already has a PO created
 app.get('/api/pos/lot-eligibility', async (req, res) => {
   try {
     const lotNo = req.query.lotNo || req.query.lot || '';
-    const result = await checkLotPoEligibility(lotNo);
+    const materialName = req.query.materialName || req.query.itemName || req.query.material || '';
+    const excludePoNumber = req.query.excludePoNumber || '';
+    const result = await checkLotPoEligibility(lotNo, materialName, { excludePoNumber });
     res.status(200).json(result);
   } catch (err) {
     console.error('API GET /api/pos/lot-eligibility error:', err.message);
@@ -3712,19 +3715,31 @@ app.get('/api/pos/lot-eligibility', async (req, res) => {
   }
 });
 
+// POST check eligibility for all (lotNo, materialName) pairs in a PO
+app.post('/api/pos/check-items-eligibility', async (req, res) => {
+  try {
+    const result = await checkPoItemsEligibility(req.body || {});
+    res.status(200).json(result);
+  } catch (err) {
+    console.error('API POST /api/pos/check-items-eligibility error:', err.message);
+    res.status(500).json({ error: 'Failed to check PO items eligibility.' });
+  }
+});
+
 // POST create new purchase order
 app.post('/api/pos', async (req, res) => {
   try {
     const po = req.body;
-    if (po && po.lotNo && String(po.lotNo).trim()) {
-      const elig = await checkLotPoEligibility(po.lotNo);
-      if (!elig.isAllowed) {
-        return res.status(403).json({
-          error: `PO already generated for Lot #${elig.lotNo} (${elig.existingPoNumbers.join(', ')}). Approval is required before creating another PO for this lot.`,
-          requiresApproval: true,
-          eligibility: elig
-        });
-      }
+    const itemCheck = await checkPoItemsEligibility(po);
+    if (!itemCheck.isAllowed) {
+      const summary = itemCheck.duplicates
+        .map(d => `Lot #${d.lotNo} + "${d.materialName}" (${d.existingPoNumbers.join(', ')})`)
+        .join('; ');
+      return res.status(409).json({
+        error: `Already Created: ${summary}`,
+        alreadyCreated: true,
+        duplicates: itemCheck.duplicates
+      });
     }
     const savedPo = await createPO(po);
     invalidateCacheAsync('pos_');
@@ -3910,6 +3925,7 @@ app.get('/api/settings', async (req, res) => {
     const warehouseRacks = await getSetting('warehouse_racks');
     const allowMaterialPhotoEdit = await getSetting('allow_material_photo_edit');
     const allowWarehouseAddRack = await getSetting('allow_warehouse_add_rack');
+    const allowAgainstLotPo = await getSetting('allow_against_lot_po');
     const materialPricingPolicy = await getSetting('material_pricing_policy');
     const varianceExcludedMaterials = await getSetting('variance_excluded_materials');
     const payload = {
@@ -3919,6 +3935,7 @@ app.get('/api/settings', async (req, res) => {
       warehouseRacks: warehouseRacks || [],
       allowMaterialPhotoEdit: (allowMaterialPhotoEdit !== null && allowMaterialPhotoEdit !== undefined) ? Boolean(allowMaterialPhotoEdit) : true,
       allowWarehouseAddRack: (allowWarehouseAddRack !== null && allowWarehouseAddRack !== undefined) ? Boolean(allowWarehouseAddRack) : false,
+      allowAgainstLotPo: (allowAgainstLotPo !== null && allowAgainstLotPo !== undefined) ? Boolean(allowAgainstLotPo) : false,
       materialPricingPolicy: materialPricingPolicy || 'fcfs',
       varianceExcludedMaterials: Array.isArray(varianceExcludedMaterials) && varianceExcludedMaterials.length > 0
         ? varianceExcludedMaterials
