@@ -3926,6 +3926,7 @@ app.get('/api/settings', async (req, res) => {
     const allowMaterialPhotoEdit = await getSetting('allow_material_photo_edit');
     const allowWarehouseAddRack = await getSetting('allow_warehouse_add_rack');
     const allowAgainstLotPo = await getSetting('allow_against_lot_po');
+    const globalNotice = await getSetting('global_notice');
     const materialPricingPolicy = await getSetting('material_pricing_policy');
     const varianceExcludedMaterials = await getSetting('variance_excluded_materials');
     const payload = {
@@ -3936,6 +3937,7 @@ app.get('/api/settings', async (req, res) => {
       allowMaterialPhotoEdit: (allowMaterialPhotoEdit !== null && allowMaterialPhotoEdit !== undefined) ? Boolean(allowMaterialPhotoEdit) : true,
       allowWarehouseAddRack: (allowWarehouseAddRack !== null && allowWarehouseAddRack !== undefined) ? Boolean(allowWarehouseAddRack) : false,
       allowAgainstLotPo: (allowAgainstLotPo !== null && allowAgainstLotPo !== undefined) ? Boolean(allowAgainstLotPo) : false,
+      globalNotice: (globalNotice && typeof globalNotice === 'object') ? globalNotice : { text: '', type: 'info', updatedAt: '', updatedBy: '' },
       materialPricingPolicy: materialPricingPolicy || 'fcfs',
       varianceExcludedMaterials: Array.isArray(varianceExcludedMaterials) && varianceExcludedMaterials.length > 0
         ? varianceExcludedMaterials
