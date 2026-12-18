@@ -7918,6 +7918,91 @@ export const resequenceConeItemCodesSql = async () => {
   return { count: rows.length, coneItemCodes: updated };
 };
 
+let _zipDoriTableReady = false;
+const ensureZipDoriIssuesTable = async () => {
+  if (_zipDoriTableReady) return;
+  await pool.execute(`
+    CREATE TABLE IF NOT EXISTS zip_dori_issues (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      slip_no VARCHAR(60) UNIQUE,
+      po_type VARCHAR(20) NOT NULL,
+      po_number VARCHAR(100),
+      order_id INT,
+      lot_number VARCHAR(60),
+      version VARCHAR(20),
+      garment_type VARCHAR(120),
+      style VARCHAR(160),
+      fabric VARCHAR(160),
+      supplier_name VARCHAR(160),
+      receiver_name VARCHAR(160) NOT NULL,
+      department VARCHAR(120),
+      issued_by VARCHAR(120),
+      issue_date VARCHAR(40),
+      pieces_issued DECIMAL(12,2) NOT NULL DEFAULT 0,
+      total_po_pieces DECIMAL(12,2) DEFAULT 0,
+      placements_summary TEXT,
+      remarks TEXT,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  _zipDoriTableReady = true;
+};
+
+export const getAllZipDoriIssues = async () => {
+  await ensureZipDoriIssuesTable();
+  const [rows] = await pool.execute('SELECT * FROM zip_dori_issues ORDER BY id DESC');
+  return rows;
+};
+
+export const createZipDoriIssue = async (data) => {
+  await ensureZipDoriIssuesTable();
+  const [maxRows] = await pool.execute('SELECT COALESCE(MAX(id), 0) AS maxId FROM zip_dori_issues');
+  const nextSeq = Number(maxRows?.[0]?.maxId || 0) + 1;
+  const slipNo = (data.slip_no && String(data.slip_no).trim())
+    ? String(data.slip_no).trim()
+    : `ZD-ISS-${String(nextSeq).padStart(4, '0')}`;
+
+  const params = [
+    slipNo,
+    String(data.po_type || 'ZIP').toUpperCase(),
+    data.po_number || '',
+    data.order_id ? Number(data.order_id) : null,
+    data.lot_number || '',
+    data.version || '',
+    data.garment_type || '',
+    data.style || '',
+    data.fabric || '',
+    data.supplier_name || '',
+    String(data.receiver_name || '').trim(),
+    data.department || '',
+    data.issued_by || '',
+    data.issue_date || new Date().toISOString().slice(0, 10),
+    Number(data.pieces_issued) || 0,
+    Number(data.total_po_pieces) || 0,
+    data.placements_summary || '',
+    data.remarks || ''
+  ];
+
+  const [result] = await pool.execute(
+    `INSERT INTO zip_dori_issues (
+      slip_no, po_type, po_number, order_id, lot_number, version,
+      garment_type, style, fabric, supplier_name, receiver_name,
+      department, issued_by, issue_date, pieces_issued, total_po_pieces,
+      placements_summary, remarks
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    params
+  );
+
+  const [created] = await pool.execute('SELECT * FROM zip_dori_issues WHERE id = ?', [result.insertId]);
+  return created[0];
+};
+
+export const deleteZipDoriIssue = async (id) => {
+  await ensureZipDoriIssuesTable();
+  await pool.execute('DELETE FROM zip_dori_issues WHERE id = ?', [id]);
+  return { deleted: true, id };
+};
+
 // ── Export pool as default ────────────────────────────────────────────────────
 export default pool;
 

@@ -62,6 +62,9 @@ import {
   getNextPoNumber,
   getNextGeneralPoNumber,
   getAllZipOrders,
+  getAllZipDoriIssues,
+  createZipDoriIssue,
+  deleteZipDoriIssue,
   createMaterialCapture,
   getAllMaterialCaptures,
   recordMaterialTransfer,
@@ -5215,6 +5218,46 @@ app.get('/api/zip-orders', async (req, res) => {
   } catch (err) {
     console.error('API GET /api/zip-orders error:', err.message);
     res.status(500).json({ error: 'Failed to retrieve zip orders.' });
+  }
+});
+
+// GET all zip & dori PO issue records
+app.get('/api/zip-dori-issues', async (req, res) => {
+  try {
+    const rows = await getAllZipDoriIssues();
+    res.status(200).json(rows);
+  } catch (err) {
+    console.error('API GET /api/zip-dori-issues error:', err.message);
+    res.status(500).json({ error: 'Failed to retrieve zip & dori issue records.' });
+  }
+});
+
+// POST save a new zip or dori PO issue record
+app.post('/api/zip-dori-issues', async (req, res) => {
+  try {
+    const { receiver_name, pieces_issued } = req.body || {};
+    if (!receiver_name || !String(receiver_name).trim()) {
+      return res.status(400).json({ error: 'Receiver name is required.' });
+    }
+    if (!pieces_issued || Number(pieces_issued) <= 0) {
+      return res.status(400).json({ error: 'Issued pieces must be greater than 0.' });
+    }
+    const created = await createZipDoriIssue(req.body);
+    res.status(201).json({ ok: true, data: created });
+  } catch (err) {
+    console.error('API POST /api/zip-dori-issues error:', err.message);
+    res.status(500).json({ error: err.message || 'Failed to save zip/dori issue.' });
+  }
+});
+
+// DELETE a zip/dori PO issue record by id
+app.delete('/api/zip-dori-issues/:id', async (req, res) => {
+  try {
+    await deleteZipDoriIssue(req.params.id);
+    res.status(200).json({ ok: true, message: 'Issue record deleted.' });
+  } catch (err) {
+    console.error('API DELETE /api/zip-dori-issues/:id error:', err.message);
+    res.status(500).json({ error: 'Failed to delete issue record.' });
   }
 });
 
