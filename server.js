@@ -968,6 +968,7 @@ const CUTTING_MATRIX_CSV_CACHE_PATH = path.join(CACHE_DIR, 'cutting_matrix_gid0.
 
 let lastMainFetchTime = 0;
 let lastCuttingFetchTime = 0;
+let lastCuttingMatrixFetchTime = 0;
 
 export function getMainSheetUrl() {
   const mainId = process.env.GOOGLE_SHEET_ID || '';
@@ -1060,7 +1061,7 @@ export async function getCuttingLotsCSV(force = false) {
   const now = Date.now();
   const cacheExists = fs.existsSync(CUTTING_SHEET_CSV_CACHE_PATH);
 
-  if (!force && cacheExists && (now - lastCuttingFetchTime < CACHE_TTL_MS)) {
+  if (!force && cacheExists && (now - lastCuttingFetchTime < (CACHE_TTL_MS - 5000))) {
     return fs.readFileSync(CUTTING_SHEET_CSV_CACHE_PATH, 'utf8');
   }
 
@@ -1093,7 +1094,7 @@ async function getCuttingMatrixBlocksCSV(force = false) {
   const now = Date.now();
   const cacheExists = fs.existsSync(CUTTING_MATRIX_CSV_CACHE_PATH);
 
-  if (!force && cacheExists && (now - lastFetchTime < CACHE_TTL_MS)) {
+  if (!force && cacheExists && (now - lastCuttingMatrixFetchTime < (CACHE_TTL_MS - 5000))) {
     return fs.readFileSync(CUTTING_MATRIX_CSV_CACHE_PATH, 'utf8');
   }
 
@@ -1101,6 +1102,7 @@ async function getCuttingMatrixBlocksCSV(force = false) {
     const csvText = await fetchCsvWithRetry(url, 25000, 2);
     if (csvText) {
       fs.writeFileSync(CUTTING_MATRIX_CSV_CACHE_PATH, csvText, 'utf8');
+      lastCuttingMatrixFetchTime = now;
       return csvText;
     }
   } catch (err) {
@@ -4402,6 +4404,7 @@ app.delete('/api/elastic-issues/:id', async (req, res) => {
 
 // GET cutting matrix and header data by lot number
 app.get('/api/cutting/:lotNo', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
   try {
     const lotNo = req.params.lotNo.trim();
     const forceFresh = req.query.refresh === 'true' || req.query.fresh === 'true';
@@ -4417,35 +4420,92 @@ app.get('/api/cutting/:lotNo', async (req, res) => {
       }
     }
 
-    // Authoritative check against detailed matrix sheet (gid=0)
-    try {
-      const matrixCsv = await getCuttingMatrixBlocksCSV(forceFresh);
-      if (matrixCsv) {
-        const lotMatrixMap = parseCuttingMatrixBlocks(matrixCsv);
-        const block = lotMatrixMap.get(lotNo.toLowerCase());
-        if (block && block.matrix && block.matrix.length > 0) {
-          const matrixTotal = block.matrix.reduce((sum, r) => sum + (Number(r.totalPcs) || 0), 0);
-          const matrixMtime = fs.existsSync(CUTTING_MATRIX_CSV_CACHE_PATH) ? fs.statSync(CUTTING_MATRIX_CSV_CACHE_PATH).mtime.toISOString() : new Date().toISOString();
-          result = {
-            header: {
-              ...(result?.header || {}),
-              Lot_Number: lotNo,
-              Style: block.style || result?.header?.Style,
-              Fabric: block.fabric || result?.header?.Fabric,
-              Garment_Type: block.garmentType || result?.header?.Garment_Type,
-              Cutting_Qty: matrixTotal > 0 ? matrixTotal : result?.header?.Cutting_Qty,
-              Saved_At: result?.header?.Saved_At || matrixMtime,
-              updated_at: result?.header?.updated_at || result?.header?.Saved_At || matrixMtime
-            },
-            rows: block.matrix,
-            cuttingQty: matrixTotal > 0 ? matrixTotal : (result?.header?.Cutting_Qty || 0),
-            updatedAt: result?.header?.updated_at || result?.header?.Saved_At || matrixMtime,
-            source: 'Cutting Matrix Sheet'
-          };
+    const hasDbRecord = Boolean(result && result.header && (
+      (Array.isArray(result.rows) && result.rows.length > 0) || Number(result.header.Cutting_Qty) > 0
+    ));
+
+    // Read directly from indexed MySQL DB unless lot is missing in DB or ?refresh=true was requested
+    if (forceFresh || !hasDbRecord) {
+      const dbUpdatedAtMs = result?.header?.updated_at
+        ? new Date(result.header.updated_at).getTime()
+        : (result?.header?.Saved_At ? new Date(result.header.Saved_At).getTime() : 0);
+
+      try {
+        const matrixCsv = await getCuttingMatrixBlocksCSV(forceFresh);
+        if (matrixCsv) {
+          const lotMatrixMap = parseCuttingMatrixBlocks(matrixCsv);
+          const block = lotMatrixMap.get(lotNo.toLowerCase());
+          const matrixMtimeMs = fs.existsSync(CUTTING_MATRIX_CSV_CACHE_PATH)
+            ? fs.statSync(CUTTING_MATRIX_CSV_CACHE_PATH).mtimeMs
+            : Date.now();
+          const matrixMtime = new Date(matrixMtimeMs).toISOString();
+
+          const hasDbRows = Array.isArray(result?.rows) && result.rows.length > 0;
+          const shouldUseSheetBlock = Boolean(
+            block && block.matrix && block.matrix.length > 0 &&
+            (forceFresh || !hasDbRows || matrixMtimeMs > dbUpdatedAtMs)
+          );
+
+          if (shouldUseSheetBlock) {
+            const matrixTotal = block.matrix.reduce((sum, r) => sum + (Number(r.totalPcs) || 0), 0);
+            const resolvedUpdatedAt = (forceFresh || matrixMtimeMs > dbUpdatedAtMs)
+              ? matrixMtime
+              : (result?.header?.updated_at || result?.header?.Saved_At || matrixMtime);
+
+            if (result?.header?.id && (forceFresh || matrixMtimeMs > dbUpdatedAtMs)) {
+              const dbQty = Number(result.header.Cutting_Qty) || 0;
+              const dbRowCount = Array.isArray(result.rows) ? result.rows.length : 0;
+              if (forceFresh || matrixTotal !== dbQty || block.matrix.length !== dbRowCount) {
+                await pool.execute(
+                  `UPDATE cutting_header SET
+                    Style = COALESCE(NULLIF(?, ''), Style),
+                    Fabric = COALESCE(NULLIF(?, ''), Fabric),
+                    Garment_Type = COALESCE(NULLIF(?, ''), Garment_Type),
+                    Cutting_Qty = CASE WHEN ? > 0 THEN ? ELSE Cutting_Qty END,
+                    updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ?`,
+                  [
+                    (block.style || '').substring(0, 255),
+                    (block.fabric || '').substring(0, 255),
+                    (block.garmentType || '').substring(0, 255),
+                    matrixTotal,
+                    matrixTotal,
+                    result.header.id
+                  ]
+                ).catch(() => {});
+                await batchEnsureCuttingsMatrix([{
+                  headerId: result.header.id,
+                  lotNo,
+                  shadesStr: result.header.Shades || '',
+                  sizesStr: result.header.Sizes || '',
+                  totalQty: matrixTotal > 0 ? matrixTotal : dbQty,
+                  challanHistory: result.header.Challan_History || '',
+                  cuttingTable: result.header.HeaderCols || 6
+                }], lotMatrixMap).catch(() => {});
+              }
+            }
+
+            result = {
+              header: {
+                ...(result?.header || {}),
+                Lot_Number: lotNo,
+                Style: block.style || result?.header?.Style,
+                Fabric: block.fabric || result?.header?.Fabric,
+                Garment_Type: block.garmentType || result?.header?.Garment_Type,
+                Cutting_Qty: matrixTotal > 0 ? matrixTotal : result?.header?.Cutting_Qty,
+                Saved_At: result?.header?.Saved_At || matrixMtime,
+                updated_at: resolvedUpdatedAt
+              },
+              rows: block.matrix,
+              cuttingQty: matrixTotal > 0 ? matrixTotal : (result?.header?.Cutting_Qty || 0),
+              updatedAt: resolvedUpdatedAt,
+              source: 'Cutting Matrix Sheet'
+            };
+          }
         }
+      } catch (e) {
+        console.warn('[API Cutting Matrix] Cache resolve warning:', e.message);
       }
-    } catch (e) {
-      console.warn('[API Cutting Matrix] Cache resolve warning:', e.message);
     }
 
     // Enrich missing fields from cutting sheet cache, main sheet, or designs table
@@ -5190,6 +5250,7 @@ app.get('/api/public/server-ip', (req, res) => {
 
 // GET all cutting headers (Zip POs) from database
 app.get('/api/cutting-headers', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
   try {
     const headers = await getAllCuttingHeaders();
     res.status(200).json(headers);
@@ -6231,7 +6292,7 @@ const server = app.listen(PORT, HOST, () => {
   // Deferred & Sequential Background Google Sheets Sync (runs 60s after startup so login & UI requests get full DB pool)
   const runSequentialBackgroundSync = async (labelPrefix = 'Periodic 30-minute sync') => {
     try {
-      await syncGoogleSheetsToDb(false).catch(err => console.warn(`[Incremental Sync Worker] ${labelPrefix} warning:`, err.message));
+      await syncGoogleSheetsToDb(true).catch(err => console.warn(`[Incremental Sync Worker] ${labelPrefix} warning:`, err.message));
       await syncOldDoriFromGoogleSheet().catch(err => console.warn(`[Old Dori Sync Worker] ${labelPrefix} warning:`, err.message));
       await syncOldZipFromGoogleSheet().catch(err => console.warn(`[Old Zip Sync Worker] ${labelPrefix} warning:`, err.message));
       await syncOldRgpFromGoogleSheet().catch(err => console.warn(`[Old RGP Sync Worker] ${labelPrefix} warning:`, err.message));

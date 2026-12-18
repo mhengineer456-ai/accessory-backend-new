@@ -1208,6 +1208,7 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
       ensureIndex('cutting_header', 'idx_ch_lot', 'Lot_Number'),
       ensureIndex('cutting_header', 'idx_ch_style', 'Style'),
       ensureIndex('cutting_header', 'idx_ch_party', 'Party_Name'),
+      ensureIndex('cutting_header', 'idx_ch_updated', 'updated_at'),
       ensureIndex('cuttings_matrix', 'idx_cm_lot', 'Lot_No'),
       ensureIndex('cuttings_matrix', 'idx_cm_header', 'header_id'),
       ensureIndex('cuttings_matrix', 'idx_cm_lot_style', 'Lot_No, style'),
@@ -3183,7 +3184,12 @@ export const createIssueLog = async (log, dbConn = pool) => {
 };
 
 export const getCuttingMatrixByLot = async (lotNo) => {
-  const [headers] = await pool.execute('SELECT * FROM cutting_header WHERE LOWER(Lot_Number) = LOWER(?)', [lotNo]);
+  const cleanLot = String(lotNo || '').trim();
+  // Indexed lookup on cutting_header(Lot_Number) first, with trimmed fallback
+  let [headers] = await pool.execute('SELECT * FROM cutting_header WHERE Lot_Number = ? ORDER BY id DESC LIMIT 1', [cleanLot]);
+  if (headers.length === 0) {
+    [headers] = await pool.execute('SELECT * FROM cutting_header WHERE LOWER(TRIM(Lot_Number)) = LOWER(TRIM(?)) ORDER BY id DESC LIMIT 1', [cleanLot]);
+  }
   if (headers.length === 0) return null;
 
   const header = headers[0];
