@@ -270,8 +270,9 @@ app.use(compression({
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
-// ── In-Memory LRU Micro-Cache (Max 150 items, O(1) eviction for low-RAM containers) ───────────────
-const MAX_CACHE_ENTRIES = 150;
+// ── In-Memory LRU Micro-Cache (Max 40 items, O(1) eviction for 512MB Render containers) ──────────
+const MAX_CACHE_ENTRIES = 40;
+const MEMORY_RSS_GUARD_BYTES = 360 * 1024 * 1024; // Clear cache if RSS approaches 360MB
 const memoryCache = new Map();
 let cacheHits = 0;
 let cacheMisses = 0;
@@ -295,6 +296,10 @@ function getCached(key) {
 }
 
 function setCached(key, data, ttlMs = 30000) {
+  if (process.memoryUsage().rss > MEMORY_RSS_GUARD_BYTES) {
+    memoryCache.clear();
+    return;
+  }
   if (memoryCache.size >= MAX_CACHE_ENTRIES) {
     // Empty cache when full as requested
     console.log(`[Memory Cache] Cache full (${memoryCache.size}/${MAX_CACHE_ENTRIES} entries). Emptying cache...`);
@@ -1524,8 +1529,20 @@ export async function ensureCuttingTablesExist() {
   }
 }
 
+let activeSyncPromise = null;
+
 // Reusable function to synchronize Google Sheets lots into MySQL database in batch (<300ms)
 export async function syncGoogleSheetsToDb(force = false) {
+  if (activeSyncPromise) {
+    return activeSyncPromise;
+  }
+  activeSyncPromise = _runSyncGoogleSheetsToDb(force).finally(() => {
+    activeSyncPromise = null;
+  });
+  return activeSyncPromise;
+}
+
+async function _runSyncGoogleSheetsToDb(force = false) {
   const syncStartTime = Date.now();
   try {
     await ensureCuttingTablesExist();

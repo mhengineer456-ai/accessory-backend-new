@@ -5,9 +5,9 @@
   "main": "server.js",
   "type": "module",
   "scripts": {
-    "start": "node --max-old-space-size=768 server.js",
-    "dev": "node --max-old-space-size=768 server.js",
-    "dev:watch": "node --watch --max-old-space-size=768 server.js"
+    "start": "node --max-old-space-size=384 server.js",
+    "dev": "node --max-old-space-size=384 server.js",
+    "dev:watch": "node --watch --max-old-space-size=384 server.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
