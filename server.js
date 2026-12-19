@@ -42,6 +42,7 @@ import {
   setSetting,
   getAllIssueLogs,
   createIssueLog,
+  getCuttingHeaderOnlyByLot,
   getCuttingMatrixByLot,
   createHistoryEntry,
   getAllHistory,
@@ -1359,7 +1360,8 @@ async function batchEnsureCuttingsMatrix(items, lotMatrixMap = null) {
       const uniqueShades = parsedShades.filter(s => s.color.length > 0);
       if (uniqueShades.length === 0) uniqueShades.push({ color: 'Standard', count: 1 });
 
-      const total = parseInt(totalQty, 10) || uniqueShades.length;
+      const total = parseInt(totalQty, 10) || 0;
+      if (total <= 0) continue; // Never generate dummy 1-pc-per-color rows when totalQty is 0
       const totalRatio = uniqueShades.reduce((sum, s) => sum + s.count, 0) || uniqueShades.length;
 
       breakdownItems = uniqueShades.map(s => ({
@@ -4408,6 +4410,87 @@ app.get('/api/cutting/:lotNo', async (req, res) => {
   try {
     const lotNo = req.params.lotNo.trim();
     const forceFresh = req.query.refresh === 'true' || req.query.fresh === 'true';
+    const headerOnly = req.query.headerOnly === 'true';
+
+    if (headerOnly) {
+      let headerResult = await getCuttingHeaderOnlyByLot(lotNo);
+      const dbQty = Number(headerResult?.cuttingQty) || 0;
+
+      // If forceFresh (?refresh=true), lot missing, or Cutting_Qty looks like a small color-count fallback (<= 15), check Cutting Sheet CSV's Cutting Qty column
+      if (forceFresh || !headerResult || dbQty <= 15) {
+        try {
+          const cuttingCsv = await getCuttingLotsCSV(forceFresh);
+          if (cuttingCsv) {
+            const cRows = parseCSV(cuttingCsv);
+            const cMatch = cRows.find(r => {
+              const rLot = (r['Lot Number'] || r['Lot No'] || r['Job Order No'] || r['lot'] || '').trim().toLowerCase();
+              return rLot === lotNo.toLowerCase();
+            });
+            if (cMatch) {
+              const sheetQty = parseInt(cMatch['Cutting Qty'] || cMatch['Cutting_Qty'] || cMatch['Quantity'] || 0, 10) || 0;
+              const sheetStyle = String(cMatch['Style'] || '').trim();
+              const sheetFabric = String(cMatch['Fabric'] || '').trim();
+              const sheetBrand = String(cMatch['BRAND'] || cMatch['Brand'] || '').trim();
+              const sheetParty = String(cMatch['PARTY NAME'] || cMatch['Party Name'] || cMatch['Party_Name'] || '').trim();
+              const sheetSizes = String(cMatch['Sizes'] || cMatch['Size'] || '').trim();
+
+              if (headerResult?.header?.id && sheetQty > 0 && (forceFresh || sheetQty !== dbQty)) {
+                await pool.execute(
+                  `UPDATE cutting_header SET
+                    Cutting_Qty = ?,
+                    Style = COALESCE(NULLIF(?, ''), Style),
+                    Fabric = COALESCE(NULLIF(?, ''), Fabric),
+                    Brand = COALESCE(NULLIF(?, ''), Brand),
+                    Party_Name = COALESCE(NULLIF(?, ''), Party_Name),
+                    Sizes = COALESCE(NULLIF(?, ''), Sizes),
+                    updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ?`,
+                  [sheetQty, sheetStyle.substring(0, 255), sheetFabric.substring(0, 255), sheetBrand.substring(0, 255), sheetParty.substring(0, 255), sheetSizes.substring(0, 255), headerResult.header.id]
+                ).catch(() => {});
+              }
+
+              const nowIso = new Date().toISOString();
+              headerResult = {
+                header: {
+                  ...(headerResult?.header || {}),
+                  Lot_Number: lotNo,
+                  Style: sheetStyle || headerResult?.header?.Style || '',
+                  Fabric: sheetFabric || headerResult?.header?.Fabric || '',
+                  Brand: sheetBrand || headerResult?.header?.Brand || '',
+                  Party_Name: sheetParty || headerResult?.header?.Party_Name || '',
+                  Sizes: sheetSizes || headerResult?.header?.Sizes || '',
+                  Cutting_Qty: sheetQty > 0 ? sheetQty : dbQty,
+                  updated_at: nowIso
+                },
+                rows: [],
+                cuttingQty: sheetQty > 0 ? sheetQty : dbQty,
+                updatedAt: nowIso,
+                source: 'Cutting Header Sheet'
+              };
+            }
+          }
+        } catch (csvErr) {
+          console.warn('[API Cutting HeaderOnly] CSV refresh warning:', csvErr.message);
+        }
+      }
+
+      if (headerResult && headerResult.header) {
+        const h = headerResult.header;
+        headerResult.lotNumber = h.Lot_Number || lotNo;
+        headerResult.style = h.Style || '';
+        headerResult.fabric = h.Fabric || '';
+        headerResult.garmentType = h.Garment_Type || '';
+        headerResult.brand = h.Brand || '';
+        headerResult.partyName = h.Party_Name || '';
+        headerResult.sizes = h.Sizes || '';
+        headerResult.supervisor = h.Supervisor || '';
+        headerResult.cuttingQty = Number(h.Cutting_Qty) || 0;
+        headerResult.updatedAt = h.updated_at || h.Saved_At || null;
+        return res.status(200).json(headerResult);
+      }
+      return res.status(404).json({ error: `Lot ${lotNo} not found in cutting_header` });
+    }
+
     let result = await getCuttingMatrixByLot(lotNo);
 
     // If not found, and lotNo is versioned (e.g. 11028-V2), check if we can duplicate from base lot
@@ -4420,12 +4503,18 @@ app.get('/api/cutting/:lotNo', async (req, res) => {
       }
     }
 
-    const hasDbRecord = Boolean(result && result.header && (
+    const dbTotal = Array.isArray(result?.rows)
+      ? result.rows.reduce((sum, r) => sum + (Number(r.totalPcs) || 0), 0)
+      : (Number(result?.header?.Cutting_Qty) || 0);
+    const isDummyFallbackInDb = Boolean(
+      Array.isArray(result?.rows) && result.rows.length > 0 && dbTotal <= result.rows.length
+    );
+    const hasDbRecord = Boolean(result && result.header && !isDummyFallbackInDb && (
       (Array.isArray(result.rows) && result.rows.length > 0) || Number(result.header.Cutting_Qty) > 0
     ));
 
-    // Read directly from indexed MySQL DB unless lot is missing in DB or ?refresh=true was requested
-    if (forceFresh || !hasDbRecord) {
+    // Read directly from indexed MySQL DB unless lot is missing/dummy in DB or ?refresh=true was requested
+    if (forceFresh || !hasDbRecord || isDummyFallbackInDb) {
       const dbUpdatedAtMs = result?.header?.updated_at
         ? new Date(result.header.updated_at).getTime()
         : (result?.header?.Saved_At ? new Date(result.header.Saved_At).getTime() : 0);
@@ -4441,9 +4530,10 @@ app.get('/api/cutting/:lotNo', async (req, res) => {
           const matrixMtime = new Date(matrixMtimeMs).toISOString();
 
           const hasDbRows = Array.isArray(result?.rows) && result.rows.length > 0;
+          const matrixTotalCandidate = block?.matrix?.reduce((sum, r) => sum + (Number(r.totalPcs) || 0), 0) || 0;
           const shouldUseSheetBlock = Boolean(
             block && block.matrix && block.matrix.length > 0 &&
-            (forceFresh || !hasDbRows || matrixMtimeMs > dbUpdatedAtMs)
+            (forceFresh || !hasDbRows || (isDummyFallbackInDb && matrixTotalCandidate > dbTotal) || matrixMtimeMs > dbUpdatedAtMs)
           );
 
           if (shouldUseSheetBlock) {
@@ -4472,7 +4562,7 @@ app.get('/api/cutting/:lotNo', async (req, res) => {
                     matrixTotal,
                     result.header.id
                   ]
-                ).catch(() => {});
+                ).catch(() => { });
                 await batchEnsureCuttingsMatrix([{
                   headerId: result.header.id,
                   lotNo,
@@ -4481,7 +4571,7 @@ app.get('/api/cutting/:lotNo', async (req, res) => {
                   totalQty: matrixTotal > 0 ? matrixTotal : dbQty,
                   challanHistory: result.header.Challan_History || '',
                   cuttingTable: result.header.HeaderCols || 6
-                }], lotMatrixMap).catch(() => {});
+                }], lotMatrixMap).catch(() => { });
               }
             }
 
@@ -4506,6 +4596,11 @@ app.get('/api/cutting/:lotNo', async (req, res) => {
       } catch (e) {
         console.warn('[API Cutting Matrix] Cache resolve warning:', e.message);
       }
+    }
+
+    // Never return dummy 1-pc-per-color fallback rows to the UI
+    if (isDummyFallbackInDb && result?.source !== 'Cutting Matrix Sheet') {
+      result.rows = [];
     }
 
     // Enrich missing fields from cutting sheet cache, main sheet, or designs table

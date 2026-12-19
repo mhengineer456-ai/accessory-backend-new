@@ -3183,17 +3183,59 @@ export const createIssueLog = async (log, dbConn = pool) => {
   }
 };
 
+export const getCuttingHeaderOnlyByLot = async (lotNo) => {
+  const cleanLot = String(lotNo || '').trim();
+  let [headers] = await pool.execute('SELECT * FROM cutting_header WHERE Lot_Number = ? ORDER BY Cutting_Qty DESC, id DESC LIMIT 1', [cleanLot]);
+  if (headers.length === 0) {
+    [headers] = await pool.execute('SELECT * FROM cutting_header WHERE LOWER(TRIM(Lot_Number)) = LOWER(TRIM(?)) ORDER BY Cutting_Qty DESC, id DESC LIMIT 1', [cleanLot]);
+  }
+  if (headers.length === 0) return null;
+  const header = headers[0];
+  return {
+    header,
+    rows: [],
+    cuttingQty: Number(header.Cutting_Qty) || 0,
+    updatedAt: header.updated_at || header.Saved_At || null,
+    source: 'Cutting Header DB'
+  };
+};
+
 export const getCuttingMatrixByLot = async (lotNo) => {
   const cleanLot = String(lotNo || '').trim();
-  // Indexed lookup on cutting_header(Lot_Number) first, with trimmed fallback
-  let [headers] = await pool.execute('SELECT * FROM cutting_header WHERE Lot_Number = ? ORDER BY id DESC LIMIT 1', [cleanLot]);
+  // Indexed lookup on cutting_header(Lot_Number) — fetch all matching headers in case duplicates exist
+  let [headers] = await pool.execute('SELECT * FROM cutting_header WHERE Lot_Number = ? ORDER BY Cutting_Qty DESC, id DESC', [cleanLot]);
   if (headers.length === 0) {
-    [headers] = await pool.execute('SELECT * FROM cutting_header WHERE LOWER(TRIM(Lot_Number)) = LOWER(TRIM(?)) ORDER BY id DESC LIMIT 1', [cleanLot]);
+    [headers] = await pool.execute('SELECT * FROM cutting_header WHERE LOWER(TRIM(Lot_Number)) = LOWER(TRIM(?)) ORDER BY Cutting_Qty DESC, id DESC', [cleanLot]);
   }
   if (headers.length === 0) return null;
 
-  const header = headers[0];
-  const [matrixRows] = await pool.execute('SELECT * FROM cuttings_matrix WHERE header_id = ?', [header.id]);
+  let header = headers[0];
+  let matrixRows = [];
+
+  if (headers.length === 1) {
+    [matrixRows] = await pool.execute('SELECT * FROM cuttings_matrix WHERE header_id = ?', [header.id]);
+  } else {
+    // Multiple header rows exist for the same Lot_Number (e.g. 1851 & 1852): pick the one with real highest matrix total
+    const headerIds = headers.map(h => h.id);
+    const placeholders = headerIds.map(() => '?').join(', ');
+    const [allMatrixRows] = await pool.execute(`SELECT * FROM cuttings_matrix WHERE header_id IN (${placeholders})`, headerIds);
+    const rowsByHeader = new Map();
+    for (const r of allMatrixRows) {
+      if (!rowsByHeader.has(r.header_id)) rowsByHeader.set(r.header_id, []);
+      rowsByHeader.get(r.header_id).push(r);
+    }
+    let bestScore = -1;
+    for (const h of headers) {
+      const hRows = rowsByHeader.get(h.id) || [];
+      const hSum = hRows.reduce((s, r) => s + (Number(r.Total_Pcs) || 0), 0);
+      const score = hSum > 0 ? hSum : (Number(h.Cutting_Qty) || 0);
+      if (score > bestScore) {
+        bestScore = score;
+        header = h;
+        matrixRows = hRows;
+      }
+    }
+  }
 
   let parsedRows = matrixRows.map(row => {
     let sizes = {};
@@ -3257,14 +3299,18 @@ export const getCuttingMatrixByLot = async (lotNo) => {
       const uniqueShades = parsedShades.filter(s => s.color.length > 0);
       if (uniqueShades.length === 0) uniqueShades.push({ color: 'As Per Spec', count: 1 });
 
-      const total = parseInt(header.Cutting_Qty, 10) || uniqueShades.length;
-      const totalRatio = uniqueShades.reduce((sum, s) => sum + s.count, 0) || uniqueShades.length;
+      const total = parseInt(header.Cutting_Qty, 10) || 0;
+      if (total > 0) {
+        const totalRatio = uniqueShades.reduce((sum, s) => sum + s.count, 0) || uniqueShades.length;
 
-      breakdownItems = uniqueShades.map(s => ({
-        color: s.color,
-        qty: Math.max(1, Math.round(total * (s.count / totalRatio)))
-      }));
+        breakdownItems = uniqueShades.map(s => ({
+          color: s.color,
+          qty: Math.max(1, Math.round(total * (s.count / totalRatio)))
+        }));
+      }
     }
+
+    if (breakdownItems.length > 0) {
 
     const rawSizes = (header.Sizes || 'M, L, XL, XXL')
       .split(/[,/;\r\n]+/)
@@ -3317,6 +3363,7 @@ export const getCuttingMatrixByLot = async (lotNo) => {
         totalPcs: itemQty
       };
     });
+    }
   }
 
   // Query latest doori payload for this lot
