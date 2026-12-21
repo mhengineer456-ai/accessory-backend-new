@@ -14,6 +14,8 @@ import {
   getUserByEmail,
   getUserById,
   getAllUsers,
+  setUserActiveStatus,
+  deleteUserById,
   createUser,
   verifyUserOtp,
   updateUserOtp,
@@ -806,6 +808,10 @@ app.post('/api/auth/login', async (req, res) => {
       return res.status(400).json({ error: 'Invalid email or password.' });
     }
 
+    if (user.is_active === 0 || user.is_active === false) {
+      return res.status(403).json({ error: 'This account has been deactivated by Admin. Login is blocked.' });
+    }
+
     // Verify Password
     const isMatch = await bcrypt.compare(password, user.password);
     if (!isMatch) {
@@ -847,6 +853,9 @@ app.get('/api/auth/me', authenticateToken, async (req, res) => {
     if (!user) {
       return res.status(404).json({ error: 'User profile not found.' });
     }
+    if (user.is_active === 0 || user.is_active === false) {
+      return res.status(403).json({ error: 'This account has been deactivated by Admin.' });
+    }
     res.status(200).json({ user });
   } catch (err) {
     console.error('Get Profile API Error:', err.message);
@@ -862,6 +871,65 @@ app.get('/api/users', async (req, res) => {
   } catch (err) {
     console.error('Get All Users API Error:', err.message);
     res.status(500).json({ error: 'Server error fetching registered users.' });
+  }
+});
+
+// 6b. Activate or Deactivate a User Account (deactivated users cannot log in)
+app.patch('/api/users/:id/status', async (req, res) => {
+  try {
+    const targetId = Number(req.params.id);
+    const { isActive, actorUserId } = req.body || {};
+    if (!targetId) {
+      return res.status(400).json({ error: 'Invalid user ID.' });
+    }
+    if (actorUserId && Number(actorUserId) === targetId && !isActive) {
+      return res.status(400).json({ error: 'You cannot deactivate your own currently logged-in account.' });
+    }
+    const existing = await getUserById(targetId);
+    if (!existing) {
+      return res.status(404).json({ error: 'User not found.' });
+    }
+    await setUserActiveStatus(targetId, Boolean(isActive));
+    res.status(200).json({
+      success: true,
+      id: targetId,
+      is_active: isActive ? 1 : 0,
+      message: isActive ? `User "${existing.name}" activated.` : `User "${existing.name}" deactivated and blocked from logging in.`
+    });
+  } catch (err) {
+    console.error('PATCH /api/users/:id/status Error:', err.message);
+    res.status(500).json({ error: 'Failed to update user status.' });
+  }
+});
+
+// 6c. Permanently Delete a User Account (must be deactivated first)
+app.delete('/api/users/:id', async (req, res) => {
+  try {
+    const targetId = Number(req.params.id);
+    const actorUserId = req.query.actorUserId || req.body?.actorUserId;
+    if (!targetId) {
+      return res.status(400).json({ error: 'Invalid user ID.' });
+    }
+    if (actorUserId && Number(actorUserId) === targetId) {
+      return res.status(400).json({ error: 'You cannot delete your own currently logged-in account.' });
+    }
+    const existing = await getUserById(targetId);
+    if (!existing) {
+      return res.status(404).json({ error: 'User not found.' });
+    }
+    const isCurrentlyActive = existing.is_active === undefined || existing.is_active === null || Number(existing.is_active) === 1;
+    if (isCurrentlyActive) {
+      return res.status(400).json({ error: 'Please deactivate this user ID first before deleting.' });
+    }
+    await deleteUserById(targetId);
+    res.status(200).json({
+      success: true,
+      id: targetId,
+      message: `User "${existing.name}" permanently deleted.`
+    });
+  } catch (err) {
+    console.error('DELETE /api/users/:id Error:', err.message);
+    res.status(500).json({ error: 'Failed to delete user.' });
   }
 });
 
@@ -3950,6 +4018,7 @@ app.get('/api/settings', async (req, res) => {
     const allowMaterialPhotoEdit = await getSetting('allow_material_photo_edit');
     const allowWarehouseAddRack = await getSetting('allow_warehouse_add_rack');
     const allowAgainstLotPo = await getSetting('allow_against_lot_po');
+    const blockDecemberWithoutBom = await getSetting('block_december_without_bom');
     const globalNotice = await getSetting('global_notice');
     const materialPricingPolicy = await getSetting('material_pricing_policy');
     const varianceExcludedMaterials = await getSetting('variance_excluded_materials');
@@ -3961,6 +4030,7 @@ app.get('/api/settings', async (req, res) => {
       allowMaterialPhotoEdit: (allowMaterialPhotoEdit !== null && allowMaterialPhotoEdit !== undefined) ? Boolean(allowMaterialPhotoEdit) : true,
       allowWarehouseAddRack: (allowWarehouseAddRack !== null && allowWarehouseAddRack !== undefined) ? Boolean(allowWarehouseAddRack) : false,
       allowAgainstLotPo: (allowAgainstLotPo !== null && allowAgainstLotPo !== undefined) ? Boolean(allowAgainstLotPo) : false,
+      blockDecemberWithoutBom: (blockDecemberWithoutBom !== null && blockDecemberWithoutBom !== undefined) ? Boolean(blockDecemberWithoutBom) : false,
       globalNotice: (globalNotice && typeof globalNotice === 'object') ? globalNotice : { text: '', type: 'info', updatedAt: '', updatedBy: '' },
       materialPricingPolicy: materialPricingPolicy || 'fcfs',
       varianceExcludedMaterials: Array.isArray(varianceExcludedMaterials) && varianceExcludedMaterials.length > 0
@@ -4054,10 +4124,54 @@ app.post('/api/issue-logs', async (req, res) => {
   }
 });
 
+// Helper to detect December 2026+ cutting dates
+function isDecemberLotDateServer(rawDate) {
+  if (!rawDate) return false;
+  const str = String(rawDate).trim();
+  if (!str) return false;
+  const dmy = str.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})/);
+  if (dmy) {
+    const month = parseInt(dmy[2], 10);
+    const year = parseInt(dmy[3], 10);
+    return year >= 2026 && month === 12;
+  }
+  const ymd = str.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/);
+  if (ymd) {
+    const year = parseInt(ymd[1], 10);
+    const month = parseInt(ymd[2], 10);
+    return year >= 2026 && month === 12;
+  }
+  const d = new Date(str);
+  if (!isNaN(d.getTime())) {
+    return d.getFullYear() >= 2026 && d.getMonth() === 11;
+  }
+  return /\bdec(ember)?\b/i.test(str) && /2026/.test(str);
+}
+
 // POST atomic issue transaction (material stock deduction + dedicated issue table + issue_logs)
 app.post('/api/issues/commit', async (req, res) => {
   try {
-    const result = await commitIssueTransaction(req.body || {});
+    const body = req.body || {};
+    const isWithoutBomIssue = Boolean(
+      body.isWithoutBom ||
+      body.issueMode === 'without_bom' ||
+      String(body.customId || body.voucherId || '').toUpperCase().startsWith('WO-')
+    );
+    const lotLookup = String(body.lotNo || body.lotId || body.designId || '').trim();
+    if (isWithoutBomIssue && lotLookup) {
+      const blockDecSetting = await getSetting('block_december_without_bom');
+      if (Boolean(blockDecSetting)) {
+        const header = await getCuttingHeaderOnlyByLot(lotLookup).catch(() => null);
+        const dateCandidate = header?.Date_of_Issue || header?.JobOrder_Date || header?.Saved_At || '';
+        if (isDecemberLotDateServer(dateCandidate)) {
+          return res.status(403).json({
+            ok: false,
+            error: `Lot #${lotLookup} is a December lot (${dateCandidate}). Without BOM issue is disabled for December lots — please issue via With BOM.`
+          });
+        }
+      }
+    }
+    const result = await commitIssueTransaction(body);
     invalidateCache('materials_');
     invalidateCacheAsync('issue_logs_');
     invalidateCacheAsync('elastic_issues_');

@@ -243,10 +243,14 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
     password     TEXT NOT NULL,
     role         VARCHAR(50) NOT NULL,
     verified     TINYINT DEFAULT 0,
+    is_active    TINYINT DEFAULT 1,
     otp_code     VARCHAR(50),
     otp_expires  DATETIME,
     created_at   DATETIME
   )`);
+  try {
+    await pool.execute('ALTER TABLE users ADD COLUMN is_active TINYINT DEFAULT 1');
+  } catch (_) {}
 
   // Designs
   await pool.execute(`CREATE TABLE IF NOT EXISTS designs (
@@ -1905,8 +1909,18 @@ export const getUserById = async (id) => {
 };
 
 export const getAllUsers = async () => {
-  const [rows] = await pool.execute('SELECT id, name, email, role, verified, created_at FROM users ORDER BY id ASC');
+  const [rows] = await pool.execute('SELECT id, name, email, role, verified, COALESCE(is_active, 1) AS is_active, created_at FROM users ORDER BY id ASC');
   return rows;
+};
+
+export const setUserActiveStatus = async (id, isActive) => {
+  const [result] = await pool.execute('UPDATE users SET is_active = ? WHERE id = ?', [isActive ? 1 : 0, id]);
+  return result.affectedRows > 0;
+};
+
+export const deleteUserById = async (id) => {
+  const [result] = await pool.execute('DELETE FROM users WHERE id = ?', [id]);
+  return result.affectedRows > 0;
 };
 
 export const createUser = async (name, email, password, role, otp_code = null, otp_expires = null) => {
