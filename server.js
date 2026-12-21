@@ -5530,6 +5530,28 @@ app.post('/api/zip-dori-issues', async (req, res) => {
       return res.status(400).json({ error: 'Issued pieces must be greater than 0.' });
     }
     const created = await createZipDoriIssue(req.body);
+
+    // Sync Zip/Dori issue to Google Sheet via Google Apps Script (non-blocking)
+    const gasUrl = process.env.GOOGLE_RGP_WEB_APP_URL || process.env.GOOGLE_MAIN_SCRIPT_URL || '';
+    if (gasUrl) {
+      const poTypeUpper = String(req.body.po_type || 'ZIP').trim().toUpperCase();
+      fetch(gasUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'materialscan_sync',
+          docType: poTypeUpper === 'DORI' ? 'DORI_PO' : 'ZIP_PO',
+          po: req.body.po_number || '',
+          lotNo: req.body.lot_number || '',
+          scanStage: 'ZIP_DORI_ISSUE',
+          name: String(receiver_name).trim(),
+          issueDate: req.body.issue_date || new Date().toISOString().slice(0, 10),
+          piecesIssued: Number(pieces_issued) || 0,
+          department: req.body.department || ''
+        })
+      }).catch(err => console.warn('[Zip/Dori Google Sheet Sync Warning]:', err.message));
+    }
+
     res.status(201).json({ ok: true, data: created });
   } catch (err) {
     console.error('API POST /api/zip-dori-issues error:', err.message);
