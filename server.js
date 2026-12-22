@@ -5534,28 +5534,338 @@ app.post('/api/zip-dori-issues', async (req, res) => {
     // Sync Zip/Dori issue to Google Sheet via Google Apps Script (non-blocking)
     const gasUrl = process.env.GOOGLE_RGP_WEB_APP_URL || process.env.GOOGLE_MAIN_SCRIPT_URL || '';
     if (gasUrl) {
-      const poTypeUpper = String(req.body.po_type || 'ZIP').trim().toUpperCase();
-      fetch(gasUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'materialscan_sync',
-          docType: poTypeUpper === 'DORI' ? 'DORI_PO' : 'ZIP_PO',
-          po: req.body.po_number || '',
-          lotNo: req.body.lot_number || '',
-          scanStage: 'ZIP_DORI_ISSUE',
-          name: String(receiver_name).trim(),
-          issueDate: req.body.issue_date || new Date().toISOString().slice(0, 10),
-          piecesIssued: Number(pieces_issued) || 0,
-          department: req.body.department || ''
+      const poTypeUpper = String(req.body.po_type || 'ZIP').trim().toUpperCase() === 'DORI' ? 'DORI' : 'ZIP';
+      const cleanLotTarget = normalizeZipDoriLotKey(req.body.lot_number || req.body.po_number || '');
+      getAllZipDoriIssues()
+        .then(allIssues => {
+          const sameLotIssues = (allIssues || [])
+            .filter(it => {
+              const t = String(it.po_type || 'ZIP').trim().toUpperCase() === 'DORI' ? 'DORI' : 'ZIP';
+              return t === poTypeUpper && normalizeZipDoriLotKey(it.lot_number || it.po_number || '') === cleanLotTarget;
+            })
+            .sort((a, b) => {
+              const da = parseSheetDateMs(a.issue_date);
+              const db = parseSheetDateMs(b.issue_date);
+              return da !== db ? da - db : Number(a.id || 0) - Number(b.id || 0);
+            });
+          const idx = sameLotIssues.findIndex(it => Number(it.id) === Number(created.id));
+          const lotIndex = idx >= 0 ? idx : Math.max(0, sameLotIssues.length - 1);
+          return fetch(gasUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              action: 'materialscan_sync',
+              docType: poTypeUpper === 'DORI' ? 'DORI_PO' : 'ZIP_PO',
+              po: req.body.po_number || '',
+              lotNo: req.body.lot_number || '',
+              lotIndex,
+              scanStage: 'ZIP_DORI_ISSUE',
+              name: String(receiver_name).trim(),
+              issueDate: req.body.issue_date || new Date().toISOString().slice(0, 10),
+              piecesIssued: Number(pieces_issued) || 0,
+              department: req.body.department || ''
+            })
+          });
         })
-      }).catch(err => console.warn('[Zip/Dori Google Sheet Sync Warning]:', err.message));
+        .catch(err => console.warn('[Zip/Dori Google Sheet Sync Warning]:', err.message));
     }
 
     res.status(201).json({ ok: true, data: created });
   } catch (err) {
     console.error('API POST /api/zip-dori-issues error:', err.message);
     res.status(500).json({ error: err.message || 'Failed to save zip/dori issue.' });
+  }
+});
+
+// Helper: Fetch and parse Zip or Dori Google Sheet CSV for comparison
+async function fetchZipDoriSheetCsv(isZip) {
+  const envRaw = isZip
+    ? (process.env.zip_google_sheet || process.env.ZIP_GOOGLE_SHEET || '')
+    : (process.env.dori_google_sheet || process.env.DORI_GOOGLE_SHEET || '');
+  const defaultId = isZip
+    ? '16mifNw0WMIlnZ1XRHsuH_8kVUm_6Y1O3uVsoM-Hjppo'
+    : '1LjwZqU26F0xwL1tEyps8txsM1qS8LLUuE-sy_4CQK6k';
+  const defaultGid = isZip ? '1773429271' : '1832763531';
+
+  const idMatch = String(envRaw).match(/\/d\/([a-zA-Z0-9_-]+)/);
+  const sheetId = idMatch ? idMatch[1] : (envRaw.trim() || defaultId);
+  const gidMatch = String(envRaw).match(/[?&#]gid=([0-9]+)/);
+  const primaryGid = gidMatch ? gidMatch[1] : defaultGid;
+
+  const gids = primaryGid === '0' ? ['0'] : [primaryGid, '0'];
+  const results = await Promise.all(
+    gids.map(async gid => {
+      const url = `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv&gid=${gid}`;
+      const resp = await fetch(url);
+      if (!resp.ok) return [];
+      const csvText = await resp.text();
+      return parseCSV(csvText);
+    })
+  );
+
+  const combined = results.flat();
+  if (combined.length === 0) {
+    throw new Error(`Failed to fetch ${isZip ? 'Zip' : 'Dori'} Google Sheet CSV`);
+  }
+  return combined;
+}
+
+function getRowFieldCI(row, candidates) {
+  if (!row) return '';
+  const keys = Object.keys(row);
+  for (const cand of candidates) {
+    const exact = keys.find(k => k.trim().toLowerCase() === cand.toLowerCase());
+    if (exact && row[exact] !== undefined && row[exact] !== null && String(row[exact]).trim() !== '') {
+      return String(row[exact]).trim();
+    }
+  }
+  return '';
+}
+
+function normalizeZipDoriLotKey(val) {
+  return String(val || '')
+    .trim()
+    .toUpperCase()
+    .replace(/^LOT\s*#?\s*/i, '')
+    .replace(/^OLD[-/]?/i, '')
+    .replace(/^(ZIP|DORI|DOORI)[-/]?/i, '')
+    .replace(/^PO[-/]?/i, '')
+    .trim();
+}
+
+function parseSheetDateMs(val) {
+  if (val instanceof Date && !Number.isNaN(val.getTime())) return val.getTime();
+  const s = String(val || '').trim();
+  if (!s) return Number.MAX_SAFE_INTEGER;
+  const dmy = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/);
+  if (dmy) {
+    const yr = dmy[3].length === 2 ? Number('20' + dmy[3]) : Number(dmy[3]);
+    return new Date(yr, Number(dmy[2]) - 1, Number(dmy[1])).getTime();
+  }
+  const t = Date.parse(s);
+  return Number.isNaN(t) ? Number.MAX_SAFE_INTEGER : t;
+}
+
+function findMatchingSheetRowsForIssue(sheetRows, issue) {
+  const poUpper = String(issue.po_number || '').trim().toUpperCase();
+  const lotUpper = String(issue.lot_number || '').trim().toUpperCase();
+  const cleanPo = normalizeZipDoriLotKey(poUpper);
+  const cleanLot = normalizeZipDoriLotKey(lotUpper);
+
+  const matches = [];
+  (sheetRows || []).forEach((r, idx) => {
+    const rPo = getRowFieldCI(r, ['po_number', 'PO #', 'PO No', 'PO Number']).toUpperCase();
+    const rLotRaw = getRowFieldCI(r, ['Lot Number', 'Lot No', 'Lot No.', 'Lot #', 'lot_number', 'Lot_Number', 'Lot']).toUpperCase();
+    const rLotClean = normalizeZipDoriLotKey(rLotRaw);
+    const isMatch =
+      (rPo && (rPo === poUpper || rPo === cleanPo || (lotUpper && rPo === lotUpper))) ||
+      (rLotRaw && (
+        rLotRaw === lotUpper ||
+        rLotRaw === cleanLot ||
+        (rLotClean && (rLotClean === cleanLot || (cleanPo && rLotClean === cleanPo)))
+      ));
+    if (isMatch) {
+      const dateStr = getRowFieldCI(r, [
+        'zip order date', 'dori order date', 'order date', 'po date',
+        'issue date', 'issue_date', 'pdf generated date',
+        'date', 'timestamp', 'created_at', 'created at'
+      ]);
+      matches.push({ row: r, rowIdx: idx, dateMs: parseSheetDateMs(dateStr) });
+    }
+  });
+
+  matches.sort((a, b) => (a.dateMs !== b.dateMs ? a.dateMs - b.dateMs : a.rowIdx - b.rowIdx));
+  return matches.map(m => m.row);
+}
+
+function buildIssueToSheetMatchMap(mysqlIssues, zipRows, doriRows) {
+  const groups = new Map();
+  for (const issue of mysqlIssues || []) {
+    const isZip = String(issue.po_type || 'ZIP').trim().toUpperCase() !== 'DORI';
+    const key = `${isZip ? 'ZIP' : 'DORI'}::${normalizeZipDoriLotKey(issue.lot_number || issue.po_number || '')}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(issue);
+  }
+
+  const map = new Map();
+  for (const groupIssues of groups.values()) {
+    groupIssues.sort((a, b) => {
+      const da = parseSheetDateMs(a.issue_date);
+      const db = parseSheetDateMs(b.issue_date);
+      return da !== db ? da - db : Number(a.id || 0) - Number(b.id || 0);
+    });
+    const first = groupIssues[0];
+    const isZip = String(first.po_type || 'ZIP').trim().toUpperCase() !== 'DORI';
+    const candidateRows = findMatchingSheetRowsForIssue(isZip ? zipRows : doriRows, first);
+
+    groupIssues.forEach((issue, idx) => {
+      const matched = candidateRows.length > 0
+        ? candidateRows[Math.min(idx, candidateRows.length - 1)]
+        : null;
+      map.set(Number(issue.id), { matched, lotIndex: idx });
+    });
+  }
+  return map;
+}
+
+// GET compare MySQL zip_dori_issues against Zip & Dori Google Sheets
+app.get('/api/zip-dori-issues/compare-sheet', async (req, res) => {
+  try {
+    const [mysqlIssues, zipRows, doriRows] = await Promise.all([
+      getAllZipDoriIssues(),
+      fetchZipDoriSheetCsv(true).catch(() => []),
+      fetchZipDoriSheetCsv(false).catch(() => [])
+    ]);
+
+    const matchMap = buildIssueToSheetMatchMap(mysqlIssues, zipRows, doriRows);
+
+    const items = (mysqlIssues || []).map(issue => {
+      const isZip = String(issue.po_type || 'ZIP').trim().toUpperCase() === 'ZIP';
+      const entry = matchMap.get(Number(issue.id)) || { matched: null, lotIndex: 0 };
+      const matched = entry.matched;
+
+      const sheetIssuedTo = matched
+        ? (isZip
+          ? getRowFieldCI(matched, ['ZIP ISSUED TO', 'Zip Issued To', 'Material Received By', 'Material_Received_By'])
+          : getRowFieldCI(matched, ['Material Received By', 'Material_Received_By', 'DORI ISSUED TO', 'Dori Issued To']))
+        : '';
+      const sheetIssuedDate = matched
+        ? (isZip
+          ? getRowFieldCI(matched, ['ZIP ISSUED DATE', 'Zip Issued Date', 'Material Received Date', 'Material_Received_Date'])
+          : getRowFieldCI(matched, ['Material Received Date', 'Material_Received_Date', 'DORI ISSUED DATE', 'Dori Issued Date']))
+        : '';
+
+      const mysqlReceiver = String(issue.receiver_name || '').trim();
+      const isSynced = Boolean(
+        matched &&
+        sheetIssuedTo &&
+        sheetIssuedDate &&
+        sheetIssuedTo.toLowerCase() === mysqlReceiver.toLowerCase()
+      );
+
+      return {
+        id: issue.id,
+        slip_no: issue.slip_no,
+        po_type: isZip ? 'ZIP' : 'DORI',
+        po_number: issue.po_number,
+        lot_number: issue.lot_number,
+        lotIndex: entry.lotIndex,
+        receiver_name: mysqlReceiver,
+        department: issue.department || '',
+        pieces_issued: Number(issue.pieces_issued) || 0,
+        issue_date: issue.issue_date || '',
+        sheetFound: Boolean(matched),
+        sheetIssuedTo,
+        sheetIssuedDate,
+        isSynced
+      };
+    });
+
+    const syncedCount = items.filter(i => i.isSynced).length;
+    const missingCount = items.length - syncedCount;
+
+    res.status(200).json({
+      ok: true,
+      totalMysql: items.length,
+      syncedCount,
+      missingCount,
+      items
+    });
+  } catch (err) {
+    console.error('API GET /api/zip-dori-issues/compare-sheet error:', err.message);
+    res.status(500).json({ ok: false, error: err.message || 'Failed to compare MySQL with Google Sheet.' });
+  }
+});
+
+// POST sync missing zip/dori issues from MySQL to Google Sheets via Google Apps Script
+app.post('/api/zip-dori-issues/sync-missing', async (req, res) => {
+  try {
+    const gasUrl = process.env.GOOGLE_RGP_WEB_APP_URL || process.env.GOOGLE_MAIN_SCRIPT_URL || '';
+    if (!gasUrl) {
+      return res.status(400).json({ ok: false, error: 'GOOGLE_RGP_WEB_APP_URL is not configured in backend .env.' });
+    }
+
+    const requestedIds = Array.isArray(req.body?.ids) ? req.body.ids.map(Number).filter(Boolean) : null;
+    const [mysqlIssues, zipRows, doriRows] = await Promise.all([
+      getAllZipDoriIssues(),
+      fetchZipDoriSheetCsv(true).catch(() => []),
+      fetchZipDoriSheetCsv(false).catch(() => [])
+    ]);
+
+    const matchMap = buildIssueToSheetMatchMap(mysqlIssues, zipRows, doriRows);
+
+    const targets = (mysqlIssues || []).filter(issue => {
+      if (requestedIds && requestedIds.length > 0) {
+        return requestedIds.includes(Number(issue.id));
+      }
+      const isZip = String(issue.po_type || 'ZIP').trim().toUpperCase() === 'ZIP';
+      const matched = (matchMap.get(Number(issue.id)) || {}).matched || null;
+      const sheetIssuedTo = matched
+        ? (isZip
+          ? getRowFieldCI(matched, ['ZIP ISSUED TO', 'Zip Issued To', 'Material Received By', 'Material_Received_By'])
+          : getRowFieldCI(matched, ['Material Received By', 'Material_Received_By', 'DORI ISSUED TO', 'Dori Issued To']))
+        : '';
+      const sheetIssuedDate = matched
+        ? (isZip
+          ? getRowFieldCI(matched, ['ZIP ISSUED DATE', 'Zip Issued Date', 'Material Received Date', 'Material_Received_Date'])
+          : getRowFieldCI(matched, ['Material Received Date', 'Material_Received_Date', 'DORI ISSUED DATE', 'Dori Issued Date']))
+        : '';
+      return !(matched && sheetIssuedTo && sheetIssuedDate && sheetIssuedTo.toLowerCase() === String(issue.receiver_name || '').trim().toLowerCase());
+    });
+
+    let synced = 0;
+    let failed = 0;
+    const details = [];
+
+    for (const issue of targets) {
+      const poTypeUpper = String(issue.po_type || 'ZIP').trim().toUpperCase();
+      const lotIndex = (matchMap.get(Number(issue.id)) || {}).lotIndex ?? 0;
+      try {
+        const gasRes = await fetch(gasUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'materialscan_sync',
+            docType: poTypeUpper === 'DORI' ? 'DORI_PO' : 'ZIP_PO',
+            po: issue.po_number || '',
+            lotNo: issue.lot_number || '',
+            lotIndex,
+            scanStage: 'ZIP_DORI_ISSUE',
+            name: String(issue.receiver_name || '').trim(),
+            issueDate: issue.issue_date || new Date().toISOString().slice(0, 10),
+            piecesIssued: Number(issue.pieces_issued) || 0,
+            department: issue.department || ''
+          })
+        });
+        const gasJson = await gasRes.json().catch(() => ({}));
+        if (gasRes.ok && gasJson.ok !== false && Number(gasJson.updatedRows || 0) > 0) {
+          synced++;
+          details.push({ id: issue.id, slip_no: issue.slip_no, ok: true, updatedRows: gasJson.updatedRows });
+        } else {
+          failed++;
+          details.push({
+            id: issue.id,
+            slip_no: issue.slip_no,
+            ok: false,
+            error: gasJson.error || (Number(gasJson.updatedRows || 0) === 0 ? 'PO/Lot row not found in Google Sheet (deploy latest googlecriptmain.gs)' : `HTTP ${gasRes.status}`)
+          });
+        }
+      } catch (e) {
+        failed++;
+        details.push({ id: issue.id, slip_no: issue.slip_no, ok: false, error: e.message });
+      }
+    }
+
+    res.status(200).json({
+      ok: true,
+      attempted: targets.length,
+      synced,
+      failed,
+      details
+    });
+  } catch (err) {
+    console.error('API POST /api/zip-dori-issues/sync-missing error:', err.message);
+    res.status(500).json({ ok: false, error: err.message || 'Failed to sync missing issues.' });
   }
 });
 

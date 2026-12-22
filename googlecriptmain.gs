@@ -1457,32 +1457,18 @@ function _handleMaterialScanSync(e, bodyObj) {
     if (docType === 'ZIP' || docType === 'ZIP_PO' || docType === 'DORI' || docType === 'DORI_PO') {
         const isZip = docType === 'ZIP' || docType === 'ZIP_PO';
         const ss = SpreadsheetApp.openById(isZip ? ZIP_SPREADSHEET_ID : DORI_SPREADSHEET_ID);
-        const sh = ss.getSheetByName(isZip ? 'ZipPurchaseOrders' : 'DoriPurchaseOrders') || ss.getSheets()[0];
-        if (!sh) return _json({ ok: false, error: 'Sheet not found' });
+        const targetGid = isZip ? 1773429271 : 1832763531;
+        const allSheets = ss.getSheets();
+        const candidateSheets = [];
+        const gidSheet = allSheets.find(s => s.getSheetId() === targetGid);
+        if (gidSheet) candidateSheets.push(gidSheet);
+        const namedSheet = ss.getSheetByName(isZip ? 'ZipPurchaseOrders' : 'DoriPurchaseOrders');
+        if (namedSheet && candidateSheets.indexOf(namedSheet) < 0) candidateSheets.push(namedSheet);
+        if (allSheets[0] && candidateSheets.indexOf(allSheets[0]) < 0) candidateSheets.push(allSheets[0]);
+        if (candidateSheets.length === 0) return _json({ ok: false, error: 'Sheet not found' });
 
-        const data = sh.getDataRange().getValues();
-        const hdrs = data[0].map(h => String(h || '').trim());
-        const hdrsLower = hdrs.map(h => h.toLowerCase());
-        const findCol = (names) => {
-            for (let k = 0; k < names.length; k++) {
-                const idx = hdrsLower.indexOf(String(names[k]).toLowerCase());
-                if (idx >= 0) return idx;
-            }
-            return -1;
-        };
-
-        const ixPo = findCol(['po_number', 'po no', 'po #', 'po number']);
-        const ixLot = findCol(['lot number', 'lot no', 'lot #', 'lot_number']);
-        let ixStatus = findCol(['status']);
-        if (ixStatus < 0) {
-            ixStatus = hdrs.length;
-            sh.getRange(1, ixStatus + 1).setValue('Status');
-            hdrs.push('Status');
-            hdrsLower.push('status');
-        }
-
-        const cleanLot = lotNo.replace(/^OLD[-/]?/i, '').replace(/^(ZIP|DORI|DOORI)[-/]?/i, '').replace(/^PO[-/]?/i, '');
-        const cleanDoc = docRef.replace(/^OLD[-/]?/i, '').replace(/^(ZIP|DORI|DOORI)[-/]?/i, '').replace(/^PO[-/]?/i, '');
+        const cleanLot = lotNo.replace(/^LOT\s*#?\s*/i, '').replace(/^OLD[-/]?/i, '').replace(/^(ZIP|DORI|DOORI)[-/]?/i, '').replace(/^PO[-/]?/i, '').trim();
+        const cleanDoc = docRef.replace(/^LOT\s*#?\s*/i, '').replace(/^OLD[-/]?/i, '').replace(/^(ZIP|DORI|DOORI)[-/]?/i, '').replace(/^PO[-/]?/i, '').trim();
         const issueDateVal = String(p.issueDate || today).trim();
 
         let nextStatus = 'Open';
@@ -1494,26 +1480,85 @@ function _handleMaterialScanSync(e, bodyObj) {
         }
 
         let updatedRows = 0;
-        const setCol = (rIdx, colNames, val) => {
-            const c = findCol(Array.isArray(colNames) ? colNames : [colNames]);
-            if (c >= 0) sh.getRange(rIdx, c + 1).setValue(val);
-        };
+        for (let sIdx = 0; sIdx < candidateSheets.length; sIdx++) {
+            const sh = candidateSheets[sIdx];
+            const data = sh.getDataRange().getValues();
+            if (!data || data.length < 2) continue;
+            const hdrs = data[0].map(h => String(h || '').trim());
+            const hdrsLower = hdrs.map(h => h.toLowerCase());
+            const findCol = (names) => {
+                for (let k = 0; k < names.length; k++) {
+                    const idx = hdrsLower.indexOf(String(names[k]).toLowerCase());
+                    if (idx >= 0) return idx;
+                }
+                return -1;
+            };
 
-        for (let i = 1; i < data.length; i++) {
-            const rowPo = ixPo >= 0 ? String(data[i][ixPo] || '').trim().toUpperCase() : '';
-            const rowLot = ixLot >= 0 ? String(data[i][ixLot] || '').trim().toUpperCase() : '';
-            if (
-                (rowPo && (rowPo === docRef || rowPo === lotNo || rowPo === cleanDoc)) ||
-                (rowLot && (rowLot === cleanLot || rowLot === cleanDoc || rowLot === lotNo))
-            ) {
-                const rIdx = i + 1;
+            const ixPo = findCol(['po_number', 'po no', 'po #', 'po number']);
+            const ixLot = findCol(['lot number', 'lot no', 'lot no.', 'lot #', 'lot_number', 'lot']);
+            const ixStatus = findCol(['status']);
+            const setCol = (rIdx, colNames, val) => {
+                const c = findCol(Array.isArray(colNames) ? colNames : [colNames]);
+                if (c >= 0) sh.getRange(rIdx, c + 1).setValue(val);
+            };
+
+            const ixDate = findCol(['zip order date', 'dori order date', 'order date', 'po date', 'issue date', 'issue_date', 'pdf generated date', 'date', 'timestamp', 'created_at', 'created at']);
+            const ixIssuedTo = findCol(isZip ? ['zip issued to', 'zip_issued_to', 'material received by', 'material_received_by'] : ['material received by', 'material_received_by', 'dori issued to', 'dori_issued_to']);
+            const parseSheetDateMs = (val) => {
+                if (val instanceof Date && !isNaN(val.getTime())) return val.getTime();
+                const s = String(val || '').trim();
+                if (!s) return Number.MAX_SAFE_INTEGER;
+                const dmy = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/);
+                if (dmy) {
+                    const yr = dmy[3].length === 2 ? Number('20' + dmy[3]) : Number(dmy[3]);
+                    return new Date(yr, Number(dmy[2]) - 1, Number(dmy[1])).getTime();
+                }
+                const t = Date.parse(s);
+                return isNaN(t) ? Number.MAX_SAFE_INTEGER : t;
+            };
+
+            const matchedRows = [];
+            for (let i = 1; i < data.length; i++) {
+                const rowPo = ixPo >= 0 ? String(data[i][ixPo] || '').trim().toUpperCase() : '';
+                const rowLotRaw = ixLot >= 0 ? String(data[i][ixLot] || '').trim().toUpperCase() : '';
+                const rowLotClean = rowLotRaw.replace(/^LOT\s*#?\s*/i, '').replace(/^OLD[-/]?/i, '').replace(/^(ZIP|DORI|DOORI)[-/]?/i, '').replace(/^PO[-/]?/i, '').trim();
+                if (
+                    (rowPo && (rowPo === docRef || rowPo === lotNo || rowPo === cleanDoc)) ||
+                    (rowLotRaw && (rowLotRaw === cleanLot || rowLotRaw === cleanDoc || rowLotRaw === lotNo || rowLotClean === cleanLot || rowLotClean === cleanDoc))
+                ) {
+                    const rIdx = i + 1;
+                    const dateMs = ixDate >= 0 ? parseSheetDateMs(data[i][ixDate]) : Number.MAX_SAFE_INTEGER;
+                    const isFilled = ixIssuedTo >= 0 && String(data[i][ixIssuedTo] || '').trim() !== '';
+                    matchedRows.push({ rIdx, rowPo, rowLot: rowLotRaw, dateMs, isFilled });
+                }
+            }
+
+            if (matchedRows.length === 0) continue;
+
+            let targetRows = matchedRows;
+            if (scanStage === 'ZIP_DORI_ISSUE' && matchedRows.length > 0) {
+                matchedRows.sort((a, b) => (a.dateMs !== b.dateMs ? a.dateMs - b.dateMs : a.rIdx - b.rIdx));
+                const hasLotIdx = p.lotIndex !== undefined && p.lotIndex !== null && p.lotIndex !== '' && !isNaN(Number(p.lotIndex));
+                if (hasLotIdx) {
+                    const idx = Math.max(0, Math.min(matchedRows.length - 1, Number(p.lotIndex)));
+                    targetRows = [matchedRows[idx]];
+                } else if (matchedRows.length === 1) {
+                    targetRows = [matchedRows[0]];
+                } else {
+                    const firstBlank = matchedRows.find(r => !r.isFilled);
+                    targetRows = [firstBlank || matchedRows[matchedRows.length - 1]];
+                }
+            }
+
+            for (let m = 0; m < targetRows.length; m++) {
+                const rIdx = targetRows[m].rIdx;
                 if (scanStage === 'ZIP_DORI_ISSUE') {
                     if (isZip) {
-                        setCol(rIdx, ['ZIP ISSUED TO', 'Zip Issued To'], name);
-                        setCol(rIdx, ['ZIP ISSUED DATE', 'Zip Issued Date'], issueDateVal);
+                        setCol(rIdx, ['ZIP ISSUED TO', 'Zip Issued To', 'Material Received By', 'Material_Received_By'], name);
+                        setCol(rIdx, ['ZIP ISSUED DATE', 'Zip Issued Date', 'Material Received Date', 'Material_Received_Date'], issueDateVal);
                     } else {
-                        setCol(rIdx, ['Material Received By', 'DORI ISSUED TO', 'Dori Issued To'], name);
-                        setCol(rIdx, ['Material Received Date', 'DORI ISSUED DATE', 'Dori Issued Date'], issueDateVal);
+                        setCol(rIdx, ['Material Received By', 'Material_Received_By', 'DORI ISSUED TO', 'Dori Issued To'], name);
+                        setCol(rIdx, ['Material Received Date', 'Material_Received_Date', 'DORI ISSUED DATE', 'Dori Issued Date'], issueDateVal);
                     }
                 } else if (scanStage === 'GATE_IN' || scanStage === 'GATE_INWARD') {
                     setCol(rIdx, ['Gate Entry Person'], name);
@@ -1524,9 +1569,10 @@ function _handleMaterialScanSync(e, bodyObj) {
                     setCol(rIdx, ['Material Received By'], name);
                     setCol(rIdx, ['Material Received Date'], today);
                 }
-                sh.getRange(rIdx, ixStatus + 1).setValue(nextStatus);
+                if (ixStatus >= 0) sh.getRange(rIdx, ixStatus + 1).setValue(nextStatus);
                 updatedRows++;
             }
+            if (updatedRows > 0) break;
         }
         return _json({ ok: true, docType, docRef, status: nextStatus, updatedRows });
     }
