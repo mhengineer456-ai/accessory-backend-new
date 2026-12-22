@@ -6865,6 +6865,7 @@ export const cancelTransactionInDb = async ({
 
   const cleanRef = String(transactionRef).trim();
   const cleanRefLower = cleanRef.toLowerCase();
+  const numericId = /^\d+$/.test(cleanRef) ? Number(cleanRef) : -1;
 
   // 2. Update status in respective table
   if (transactionType === 'po') {
@@ -6872,28 +6873,28 @@ export const cancelTransactionInDb = async ({
       `UPDATE purchase_orders 
        SET status = 'Cancelled', cancellation_reason = ?, cancelled_by = ?, cancelled_at = ?
        WHERE LOWER(poNumber) = ? OR id = ?`,
-      [reason, cancelledBy, now, cleanRefLower, cleanRef]
+      [reason, cancelledBy, now, cleanRefLower, numericId]
     );
   } else if (transactionType === 'rgp') {
     await pool.execute(
       `UPDATE rgp 
        SET status = 'Cancelled', cancellation_reason = ?, cancelled_by = ?, cancelled_at = ?
        WHERE LOWER(rgpNo) = ? OR id = ?`,
-      [reason, cancelledBy, now, cleanRefLower, cleanRef]
+      [reason, cancelledBy, now, cleanRefLower, numericId]
     );
   } else if (transactionType === 'dori') {
     await pool.execute(
       `UPDATE doori 
        SET status = 'Cancelled', cancellation_reason = ?, cancelled_by = ?, cancelled_at = ?
        WHERE LOWER(Lot_Number) = ? OR LOWER(po_number) = ? OR id = ?`,
-      [reason, cancelledBy, now, cleanRefLower, cleanRefLower, cleanRef]
+      [reason, cancelledBy, now, cleanRefLower, cleanRefLower, numericId]
     );
   } else if (transactionType === 'zip') {
     await pool.execute(
       `UPDATE zip 
        SET status = 'Cancelled', cancellation_reason = ?, cancelled_by = ?, cancelled_at = ?
        WHERE LOWER(Lot_Number) = ? OR LOWER(po_number) = ? OR id = ?`,
-      [reason, cancelledBy, now, cleanRefLower, cleanRefLower, cleanRef]
+      [reason, cancelledBy, now, cleanRefLower, cleanRefLower, numericId]
     );
     try {
       await pool.execute(
@@ -6903,12 +6904,12 @@ export const cancelTransactionInDb = async ({
         [cleanRefLower]
       );
     } catch (_) { }
-  } else if (transactionType === 'scan') {
+  } else if (transactionType === 'scan' && numericId > 0) {
     await pool.execute(
       `UPDATE scans 
        SET status = 'Cancelled', cancellation_reason = ?, cancelled_by = ?, cancelled_at = ?
        WHERE id = ?`,
-      [reason, cancelledBy, now, cleanRef]
+      [reason, cancelledBy, now, numericId]
     );
   }
 
@@ -6938,30 +6939,32 @@ export const restoreTransactionInDb = async ({ transactionType, transactionRef }
     [transactionType, cleanRefLower]
   );
 
+  const numericId = /^\d+$/.test(cleanRef) ? Number(cleanRef) : -1;
+
   if (transactionType === 'po') {
     await pool.execute(
       `UPDATE purchase_orders SET status = 'Approved', cancellation_reason = '', cancelled_by = '', cancelled_at = NULL WHERE LOWER(poNumber) = ? OR id = ?`,
-      [cleanRefLower, cleanRef]
+      [cleanRefLower, numericId]
     );
   } else if (transactionType === 'rgp') {
     await pool.execute(
       `UPDATE rgp SET status = 'Dispatched', cancellation_reason = '', cancelled_by = '', cancelled_at = NULL WHERE LOWER(rgpNo) = ? OR id = ?`,
-      [cleanRefLower, cleanRef]
+      [cleanRefLower, numericId]
     );
   } else if (transactionType === 'dori') {
     await pool.execute(
       `UPDATE doori SET status = 'Active', cancellation_reason = '', cancelled_by = '', cancelled_at = NULL WHERE LOWER(Lot_Number) = ? OR LOWER(po_number) = ? OR id = ?`,
-      [cleanRefLower, cleanRefLower, cleanRef]
+      [cleanRefLower, cleanRefLower, numericId]
     );
   } else if (transactionType === 'zip') {
     await pool.execute(
       `UPDATE zip SET status = 'Active', cancellation_reason = '', cancelled_by = '', cancelled_at = NULL WHERE LOWER(Lot_Number) = ? OR LOWER(po_number) = ? OR id = ?`,
-      [cleanRefLower, cleanRefLower, cleanRef]
+      [cleanRefLower, cleanRefLower, numericId]
     );
-  } else if (transactionType === 'scan') {
+  } else if (transactionType === 'scan' && numericId > 0) {
     await pool.execute(
       `UPDATE scans SET status = 'Active', cancellation_reason = '', cancelled_by = '', cancelled_at = NULL WHERE id = ?`,
-      [cleanRef]
+      [numericId]
     );
   }
 

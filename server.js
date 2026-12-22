@@ -4019,6 +4019,7 @@ app.get('/api/settings', async (req, res) => {
     const allowWarehouseAddRack = await getSetting('allow_warehouse_add_rack');
     const allowAgainstLotPo = await getSetting('allow_against_lot_po');
     const blockDecemberWithoutBom = await getSetting('block_december_without_bom');
+    const lockWithoutBomRgp = await getSetting('lock_without_bom_rgp');
     const globalNotice = await getSetting('global_notice');
     const materialPricingPolicy = await getSetting('material_pricing_policy');
     const varianceExcludedMaterials = await getSetting('variance_excluded_materials');
@@ -4031,6 +4032,9 @@ app.get('/api/settings', async (req, res) => {
       allowWarehouseAddRack: (allowWarehouseAddRack !== null && allowWarehouseAddRack !== undefined) ? Boolean(allowWarehouseAddRack) : false,
       allowAgainstLotPo: (allowAgainstLotPo !== null && allowAgainstLotPo !== undefined) ? Boolean(allowAgainstLotPo) : false,
       blockDecemberWithoutBom: (blockDecemberWithoutBom !== null && blockDecemberWithoutBom !== undefined) ? Boolean(blockDecemberWithoutBom) : false,
+      lockWithoutBomRgp: (lockWithoutBomRgp !== null && lockWithoutBomRgp !== undefined)
+        ? (lockWithoutBomRgp === true || lockWithoutBomRgp === 'true' || lockWithoutBomRgp === 1 || lockWithoutBomRgp === '1')
+        : true,
       globalNotice: (globalNotice && typeof globalNotice === 'object') ? globalNotice : { text: '', type: 'info', updatedAt: '', updatedBy: '' },
       materialPricingPolicy: materialPricingPolicy || 'fcfs',
       varianceExcludedMaterials: Array.isArray(varianceExcludedMaterials) && varianceExcludedMaterials.length > 0
@@ -5531,44 +5535,26 @@ app.post('/api/zip-dori-issues', async (req, res) => {
     }
     const created = await createZipDoriIssue(req.body);
 
-    // Sync Zip/Dori issue to Google Sheet via Google Apps Script (non-blocking)
-    const gasUrl = process.env.GOOGLE_RGP_WEB_APP_URL || process.env.GOOGLE_MAIN_SCRIPT_URL || '';
-    if (gasUrl) {
-      const poTypeUpper = String(req.body.po_type || 'ZIP').trim().toUpperCase() === 'DORI' ? 'DORI' : 'ZIP';
-      const cleanLotTarget = normalizeZipDoriLotKey(req.body.lot_number || req.body.po_number || '');
-      getAllZipDoriIssues()
-        .then(allIssues => {
-          const sameLotIssues = (allIssues || [])
-            .filter(it => {
-              const t = String(it.po_type || 'ZIP').trim().toUpperCase() === 'DORI' ? 'DORI' : 'ZIP';
-              return t === poTypeUpper && normalizeZipDoriLotKey(it.lot_number || it.po_number || '') === cleanLotTarget;
-            })
-            .sort((a, b) => {
-              const da = parseSheetDateMs(a.issue_date);
-              const db = parseSheetDateMs(b.issue_date);
-              return da !== db ? da - db : Number(a.id || 0) - Number(b.id || 0);
-            });
-          const idx = sameLotIssues.findIndex(it => Number(it.id) === Number(created.id));
-          const lotIndex = idx >= 0 ? idx : Math.max(0, sameLotIssues.length - 1);
-          return fetch(gasUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              action: 'materialscan_sync',
-              docType: poTypeUpper === 'DORI' ? 'DORI_PO' : 'ZIP_PO',
-              po: req.body.po_number || '',
-              lotNo: req.body.lot_number || '',
-              lotIndex,
-              scanStage: 'ZIP_DORI_ISSUE',
-              name: String(receiver_name).trim(),
-              issueDate: req.body.issue_date || new Date().toISOString().slice(0, 10),
-              piecesIssued: Number(pieces_issued) || 0,
-              department: req.body.department || ''
-            })
+    // Sync Zip/Dori issue to Google Sheet (direct Sheets API if Service Account configured, else Apps Script)
+    const poTypeUpper = String(req.body.po_type || 'ZIP').trim().toUpperCase() === 'DORI' ? 'DORI' : 'ZIP';
+    const cleanLotTarget = normalizeZipDoriLotKey(req.body.lot_number || req.body.po_number || '');
+    getAllZipDoriIssues()
+      .then(allIssues => {
+        const sameLotIssues = (allIssues || [])
+          .filter(it => {
+            const t = String(it.po_type || 'ZIP').trim().toUpperCase() === 'DORI' ? 'DORI' : 'ZIP';
+            return t === poTypeUpper && normalizeZipDoriLotKey(it.lot_number || it.po_number || '') === cleanLotTarget;
+          })
+          .sort((a, b) => {
+            const da = parseSheetDateMs(a.issue_date);
+            const db = parseSheetDateMs(b.issue_date);
+            return da !== db ? da - db : Number(a.id || 0) - Number(b.id || 0);
           });
-        })
-        .catch(err => console.warn('[Zip/Dori Google Sheet Sync Warning]:', err.message));
-    }
+        const idx = sameLotIssues.findIndex(it => Number(it.id) === Number(created.id));
+        const lotIndex = idx >= 0 ? idx : Math.max(0, sameLotIssues.length - 1);
+        return syncZipDoriIssueToGoogleSheet(created, lotIndex);
+      })
+      .catch(err => console.warn('[Zip/Dori Google Sheet Sync Warning]:', err.message));
 
     res.status(201).json({ ok: true, data: created });
   } catch (err) {
@@ -5777,14 +5763,218 @@ app.get('/api/zip-dori-issues/compare-sheet', async (req, res) => {
   }
 });
 
-// POST sync missing zip/dori issues from MySQL to Google Sheets via Google Apps Script
+function getZipDoriSheetConfig(isZip) {
+  const envRaw = isZip
+    ? (process.env.zip_google_sheet || process.env.ZIP_GOOGLE_SHEET || '')
+    : (process.env.dori_google_sheet || process.env.DORI_GOOGLE_SHEET || '');
+  const defaultId = isZip
+    ? '16mifNw0WMIlnZ1XRHsuH_8kVUm_6Y1O3uVsoM-Hjppo'
+    : '1LjwZqU26F0xwL1tEyps8txsM1qS8LLUuE-sy_4CQK6k';
+  const defaultGid = isZip ? '1773429271' : '1832763531';
+  const idMatch = String(envRaw).match(/\/d\/([a-zA-Z0-9_-]+)/);
+  const sheetId = idMatch ? idMatch[1] : (envRaw.trim() || defaultId);
+  const gidMatch = String(envRaw).match(/[?&#]gid=([0-9]+)/);
+  const primaryGid = gidMatch ? gidMatch[1] : defaultGid;
+  return { sheetId, primaryGid };
+}
+
+function getGoogleServiceAccountCreds() {
+  const rawJson = String(process.env.GOOGLE_SERVICE_ACCOUNT_JSON || '').trim();
+  if (rawJson) {
+    try {
+      const parsed = rawJson.startsWith('{') ? JSON.parse(rawJson) : JSON.parse(fs.readFileSync(rawJson, 'utf8'));
+      if (parsed?.client_email && parsed?.private_key) {
+        return { client_email: parsed.client_email, private_key: parsed.private_key.replace(/\\n/g, '\n') };
+      }
+    } catch { /* ignore invalid JSON */ }
+  }
+  const email = String(process.env.GOOGLE_CLIENT_EMAIL || '').trim();
+  const key = String(process.env.GOOGLE_PRIVATE_KEY || '').trim().replace(/\\n/g, '\n');
+  if (email && key) return { client_email: email, private_key: key };
+  return null;
+}
+
+async function getGoogleSheetsAccessToken(creds) {
+  const now = Math.floor(Date.now() / 1000);
+  const b64 = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url');
+  const unsigned = `${b64({ alg: 'RS256', typ: 'JWT' })}.${b64({
+    iss: creds.client_email,
+    scope: 'https://www.googleapis.com/auth/spreadsheets',
+    aud: 'https://oauth2.googleapis.com/token',
+    iat: now,
+    exp: now + 3600
+  })}`;
+  const sig = crypto.createSign('RSA-SHA256').update(unsigned).sign(creds.private_key, 'base64url');
+  const resp = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: `grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=${unsigned}.${sig}`
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data.access_token) {
+    throw new Error(data.error_description || data.error || 'Failed to obtain Google OAuth token');
+  }
+  return data.access_token;
+}
+
+function colIndexToA1(idx) {
+  let n = idx + 1;
+  let col = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    col = String.fromCharCode(65 + rem) + col;
+    n = Math.floor((n - 1) / 26);
+  }
+  return col;
+}
+
+async function updateZipDoriSheetDirectViaApi(issue, lotIndex = 0) {
+  const creds = getGoogleServiceAccountCreds();
+  if (!creds) return null;
+
+  const isZip = String(issue.po_type || 'ZIP').trim().toUpperCase() !== 'DORI';
+  const { sheetId, primaryGid } = getZipDoriSheetConfig(isZip);
+  const token = await getGoogleSheetsAccessToken(creds);
+
+  const metaRes = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}?fields=sheets(properties(sheetId,title))`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  const metaJson = await metaRes.json().catch(() => ({}));
+  if (!metaRes.ok) throw new Error(metaJson?.error?.message || `Sheets metadata error (${metaRes.status})`);
+
+  const targetSheet = (metaJson.sheets || []).find(s => String(s?.properties?.sheetId) === String(primaryGid)) || (metaJson.sheets || [])[0];
+  const title = targetSheet?.properties?.title;
+  if (!title) throw new Error('Target sheet tab not found');
+
+  const valsRes = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodeURIComponent(title)}`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  const valsJson = await valsRes.json().catch(() => ({}));
+  if (!valsRes.ok) throw new Error(valsJson?.error?.message || `Sheets read error (${valsRes.status})`);
+
+  const rows = valsJson.values || [];
+  if (rows.length < 2) return { ok: false, updatedRows: 0, error: 'Sheet tab is empty' };
+
+  const hdrsLower = rows[0].map(h => String(h || '').trim().toLowerCase());
+  const findCol = (names) => {
+    for (const n of names) {
+      const i = hdrsLower.indexOf(n.toLowerCase());
+      if (i >= 0) return i;
+    }
+    return -1;
+  };
+
+  const ixPo = findCol(['po_number', 'po no', 'po #', 'po number']);
+  const ixLot = findCol(['lot number', 'lot no', 'lot no.', 'lot #', 'lot_number', 'lot']);
+  const ixDate = findCol(['zip order date', 'dori order date', 'order date', 'po date', 'issue date', 'issue_date', 'pdf generated date', 'date', 'timestamp', 'created_at', 'created at']);
+  const ixRecBy = findCol(isZip ? ['zip issued to', 'zip_issued_to', 'material received by', 'material_received_by'] : ['material received by', 'material_received_by', 'dori issued to', 'dori_issued_to']);
+  const ixRecDate = findCol(isZip ? ['zip issued date', 'zip_issued_date', 'material received date', 'material_received_date'] : ['material received date', 'material_received_date', 'dori issued date', 'dori_issued_date']);
+
+  if (ixRecBy < 0 || ixRecDate < 0) {
+    return { ok: false, updatedRows: 0, error: 'Receiver/Date columns not found in Google Sheet' };
+  }
+
+  const cleanPo = normalizeZipDoriLotKey(issue.po_number || '');
+  const cleanLot = normalizeZipDoriLotKey(issue.lot_number || '');
+  const poUpper = String(issue.po_number || '').trim().toUpperCase();
+  const lotUpper = String(issue.lot_number || '').trim().toUpperCase();
+
+  const matched = [];
+  for (let i = 1; i < rows.length; i++) {
+    const rPo = ixPo >= 0 ? String(rows[i][ixPo] || '').trim().toUpperCase() : '';
+    const rLotRaw = ixLot >= 0 ? String(rows[i][ixLot] || '').trim().toUpperCase() : '';
+    const rLotClean = normalizeZipDoriLotKey(rLotRaw);
+    const isMatch =
+      (rPo && (rPo === poUpper || rPo === cleanPo || (lotUpper && rPo === lotUpper))) ||
+      (rLotRaw && (rLotRaw === lotUpper || rLotRaw === cleanLot || (rLotClean && (rLotClean === cleanLot || (cleanPo && rLotClean === cleanPo)))));
+    if (isMatch) {
+      matched.push({ rIdx: i + 1, dateMs: ixDate >= 0 ? parseSheetDateMs(rows[i][ixDate]) : Number.MAX_SAFE_INTEGER });
+    }
+  }
+
+  if (matched.length === 0) return { ok: false, updatedRows: 0, error: `Lot ${issue.lot_number || issue.po_number} not found in Google Sheet` };
+  matched.sort((a, b) => (a.dateMs !== b.dateMs ? a.dateMs - b.dateMs : a.rIdx - b.rIdx));
+  const target = matched[Math.max(0, Math.min(matched.length - 1, Number(lotIndex) || 0))];
+
+  const receiverName = String(issue.receiver_name || '').trim();
+  const issueDate = String(issue.issue_date || new Date().toISOString().slice(0, 10)).trim();
+
+  const updates = [
+    { range: `'${title}'!${colIndexToA1(ixRecBy)}${target.rIdx}`, values: [[receiverName]] },
+    { range: `'${title}'!${colIndexToA1(ixRecDate)}${target.rIdx}`, values: [[issueDate]] }
+  ];
+  const updRes = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values:batchUpdate`,
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ valueInputOption: 'USER_ENTERED', data: updates })
+    }
+  );
+  const updJson = await updRes.json().catch(() => ({}));
+  if (!updRes.ok) throw new Error(updJson?.error?.message || `Sheets update error (${updRes.status})`);
+  return { ok: true, updatedRows: 1 };
+}
+
+async function syncZipDoriIssueToGoogleSheet(issue, lotIndex = 0) {
+  const directRes = await updateZipDoriSheetDirectViaApi(issue, lotIndex);
+  if (directRes) return directRes;
+
+  const gasUrl =
+    process.env.ZIP_DORI_WEB_APP_URL ||
+    process.env.GOOGLE_ZIP_DORI_WEB_APP_URL ||
+    process.env.GOOGLE_RGP_WEB_APP_URL ||
+    process.env.GOOGLE_MAIN_SCRIPT_URL ||
+    '';
+  if (!gasUrl) {
+    return {
+      ok: false,
+      updatedRows: 0,
+      error: 'Configure GOOGLE_SERVICE_ACCOUNT_JSON (or ZIP_DORI_WEB_APP_URL / GOOGLE_RGP_WEB_APP_URL) in backend .env'
+    };
+  }
+
+  const poTypeUpper = String(issue.po_type || 'ZIP').trim().toUpperCase();
+  const gasRes = await fetch(gasUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      action: 'materialscan_sync',
+      docType: poTypeUpper === 'DORI' ? 'DORI_PO' : 'ZIP_PO',
+      po: issue.po_number || '',
+      lotNo: issue.lot_number || '',
+      lotIndex,
+      scanStage: 'ZIP_DORI_ISSUE',
+      name: String(issue.receiver_name || '').trim(),
+      issueDate: issue.issue_date || new Date().toISOString().slice(0, 10),
+      piecesIssued: Number(issue.pieces_issued) || 0,
+      department: issue.department || ''
+    })
+  });
+  const gasJson = await gasRes.json().catch(() => ({}));
+  if (gasRes.ok && gasJson.ok !== false && Number(gasJson.updatedRows || 0) > 0) {
+    return { ok: true, updatedRows: gasJson.updatedRows };
+  }
+  const rawErr = gasJson.error || '';
+  if (rawErr.includes('Missing meta.poNumber')) {
+    return {
+      ok: false,
+      updatedRows: 0,
+      error: 'Google Apps Script at GOOGLE_RGP_WEB_APP_URL is an older version. Deploy updated googlecriptmain.gs as a New Version in Apps Script, or add GOOGLE_SERVICE_ACCOUNT_JSON / ZIP_DORI_WEB_APP_URL in backend .env.'
+    };
+  }
+  return {
+    ok: false,
+    updatedRows: Number(gasJson.updatedRows || 0),
+    error: rawErr || (Number(gasJson.updatedRows || 0) === 0 ? 'PO/Lot row not found in Google Sheet' : `HTTP ${gasRes.status}`)
+  };
+}
+
+// POST sync missing zip/dori issues from MySQL to Google Sheets (direct API or Apps Script)
 app.post('/api/zip-dori-issues/sync-missing', async (req, res) => {
   try {
-    const gasUrl = process.env.GOOGLE_RGP_WEB_APP_URL || process.env.GOOGLE_MAIN_SCRIPT_URL || '';
-    if (!gasUrl) {
-      return res.status(400).json({ ok: false, error: 'GOOGLE_RGP_WEB_APP_URL is not configured in backend .env.' });
-    }
-
     const requestedIds = Array.isArray(req.body?.ids) ? req.body.ids.map(Number).filter(Boolean) : null;
     const [mysqlIssues, zipRows, doriRows] = await Promise.all([
       getAllZipDoriIssues(),
@@ -5818,36 +6008,19 @@ app.post('/api/zip-dori-issues/sync-missing', async (req, res) => {
     const details = [];
 
     for (const issue of targets) {
-      const poTypeUpper = String(issue.po_type || 'ZIP').trim().toUpperCase();
       const lotIndex = (matchMap.get(Number(issue.id)) || {}).lotIndex ?? 0;
       try {
-        const gasRes = await fetch(gasUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            action: 'materialscan_sync',
-            docType: poTypeUpper === 'DORI' ? 'DORI_PO' : 'ZIP_PO',
-            po: issue.po_number || '',
-            lotNo: issue.lot_number || '',
-            lotIndex,
-            scanStage: 'ZIP_DORI_ISSUE',
-            name: String(issue.receiver_name || '').trim(),
-            issueDate: issue.issue_date || new Date().toISOString().slice(0, 10),
-            piecesIssued: Number(issue.pieces_issued) || 0,
-            department: issue.department || ''
-          })
-        });
-        const gasJson = await gasRes.json().catch(() => ({}));
-        if (gasRes.ok && gasJson.ok !== false && Number(gasJson.updatedRows || 0) > 0) {
+        const result = await syncZipDoriIssueToGoogleSheet(issue, lotIndex);
+        if (result.ok) {
           synced++;
-          details.push({ id: issue.id, slip_no: issue.slip_no, ok: true, updatedRows: gasJson.updatedRows });
+          details.push({ id: issue.id, slip_no: issue.slip_no, ok: true, updatedRows: result.updatedRows });
         } else {
           failed++;
           details.push({
             id: issue.id,
             slip_no: issue.slip_no,
             ok: false,
-            error: gasJson.error || (Number(gasJson.updatedRows || 0) === 0 ? 'PO/Lot row not found in Google Sheet (deploy latest googlecriptmain.gs)' : `HTTP ${gasRes.status}`)
+            error: result.error
           });
         }
       } catch (e) {
