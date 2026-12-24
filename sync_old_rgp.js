@@ -367,14 +367,14 @@ export async function getOldRgpByNumber(rgpNo) {
   if (r.raw_main_json) {
     try {
       mainObj = typeof r.raw_main_json === 'string' ? JSON.parse(r.raw_main_json) : r.raw_main_json;
-    } catch (_) {}
+    } catch (_) { }
   }
 
   let items = [];
   if (r.items_json) {
     try {
       items = typeof r.items_json === 'string' ? JSON.parse(r.items_json) : r.items_json;
-    } catch (_) {}
+    } catch (_) { }
   }
 
   return {

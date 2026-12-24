@@ -250,7 +250,7 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
   )`);
   try {
     await pool.execute('ALTER TABLE users ADD COLUMN is_active TINYINT DEFAULT 1');
-  } catch (_) {}
+  } catch (_) { }
 
   // Designs
   await pool.execute(`CREATE TABLE IF NOT EXISTS designs (
@@ -2180,7 +2180,7 @@ export const createApprovalRequest = async (req) => {
     await pool.execute(
       `DELETE FROM approval_requests WHERE type = 'design_verification' AND status = 'pending' AND LOWER(TRIM(lotId)) = LOWER(TRIM(?))`,
       [req.lotId]
-    ).catch(() => {});
+    ).catch(() => { });
   }
   await pool.execute(
     `INSERT INTO approval_requests
@@ -3326,57 +3326,57 @@ export const getCuttingMatrixByLot = async (lotNo) => {
 
     if (breakdownItems.length > 0) {
 
-    const rawSizes = (header.Sizes || 'M, L, XL, XXL')
-      .split(/[,/;\r\n]+/)
-      .map(s => s.trim().toUpperCase())
-      .filter(s => s.length > 0);
+      const rawSizes = (header.Sizes || 'M, L, XL, XXL')
+        .split(/[,/;\r\n]+/)
+        .map(s => s.trim().toUpperCase())
+        .filter(s => s.length > 0);
 
-    const activeSizes = rawSizes.length > 0 ? rawSizes : standardSizes;
+      const activeSizes = rawSizes.length > 0 ? rawSizes : standardSizes;
 
-    let sizeWeights = {};
-    const sizeKeys = activeSizes.join(',');
-    if (sizeKeys === 'M,L,XL') {
-      sizeWeights = { 'M': 2, 'L': 2, 'XL': 1 };
-    } else if (sizeKeys === 'S,M,L,XL') {
-      sizeWeights = { 'S': 1, 'M': 2, 'L': 2, 'XL': 1 };
-    } else {
-      activeSizes.forEach(sz => { sizeWeights[sz] = 1; });
-    }
-    const totalWeight = activeSizes.reduce((sum, sz) => sum + (sizeWeights[sz] || 1), 0);
-
-    parsedRows = breakdownItems.map(bItem => {
-      const sizeMap = {};
-      const itemQty = bItem.qty;
-
-      if (activeSizes.length === 1) {
-        sizeMap[activeSizes[0]] = itemQty;
+      let sizeWeights = {};
+      const sizeKeys = activeSizes.join(',');
+      if (sizeKeys === 'M,L,XL') {
+        sizeWeights = { 'M': 2, 'L': 2, 'XL': 1 };
+      } else if (sizeKeys === 'S,M,L,XL') {
+        sizeWeights = { 'S': 1, 'M': 2, 'L': 2, 'XL': 1 };
       } else {
-        let distributedSum = 0;
-        activeSizes.forEach((sz, sIdx) => {
-          if (sIdx === activeSizes.length - 1) {
-            sizeMap[sz] = Math.max(0, itemQty - distributedSum);
-          } else {
-            const w = sizeWeights[sz] || 1;
-            const szQty = Math.round(itemQty * (w / totalWeight));
-            sizeMap[sz] = szQty;
-            distributedSum += szQty;
-          }
-        });
+        activeSizes.forEach(sz => { sizeWeights[sz] = 1; });
       }
+      const totalWeight = activeSizes.reduce((sum, sz) => sum + (sizeWeights[sz] || 1), 0);
 
-      if (activeSizes.every(sz => standardSizes.includes(sz))) {
-        standardSizes.forEach(sz => {
-          if (sizeMap[sz] === undefined) sizeMap[sz] = 0;
-        });
-      }
+      parsedRows = breakdownItems.map(bItem => {
+        const sizeMap = {};
+        const itemQty = bItem.qty;
 
-      return {
-        color: bItem.color,
-        cuttingTable: tableNo,
-        sizes: sizeMap,
-        totalPcs: itemQty
-      };
-    });
+        if (activeSizes.length === 1) {
+          sizeMap[activeSizes[0]] = itemQty;
+        } else {
+          let distributedSum = 0;
+          activeSizes.forEach((sz, sIdx) => {
+            if (sIdx === activeSizes.length - 1) {
+              sizeMap[sz] = Math.max(0, itemQty - distributedSum);
+            } else {
+              const w = sizeWeights[sz] || 1;
+              const szQty = Math.round(itemQty * (w / totalWeight));
+              sizeMap[sz] = szQty;
+              distributedSum += szQty;
+            }
+          });
+        }
+
+        if (activeSizes.every(sz => standardSizes.includes(sz))) {
+          standardSizes.forEach(sz => {
+            if (sizeMap[sz] === undefined) sizeMap[sz] = 0;
+          });
+        }
+
+        return {
+          color: bItem.color,
+          cuttingTable: tableNo,
+          sizes: sizeMap,
+          totalPcs: itemQty
+        };
+      });
     }
   }
 
@@ -3653,15 +3653,15 @@ export const getAllScanAppEntries = async (options = {}) => {
   try {
     const [s] = await pool.execute('SELECT id, lot_number, scan_type, person_name, material_name, quantity, supplier_name, scanned_at FROM scans ORDER BY scanned_at DESC LIMIT 1000');
     scanRows = Array.isArray(s) ? s : [];
-  } catch (_) {}
+  } catch (_) { }
   try {
     const [r] = await pool.execute('SELECT rgp_no, lot_number, material_name, total_qty, vendor_name, status, material_out_scanned, material_out_scanned_at, material_return_scanned, material_return_scanned_at, gate_entry_scanned, gate_entry_scanned_at, created_at FROM rgp ORDER BY id DESC LIMIT 500');
     rgpRows = Array.isArray(r) ? r : [];
-  } catch (_) {}
+  } catch (_) { }
   try {
     const [p] = await pool.execute('SELECT poNumber, vendorName, status, items, gate_scanned, gate_scanned_at, material_scanned, material_scanned_at, store_scanned, store_scanned_at, date FROM purchase_orders ORDER BY id DESC LIMIT 500');
     poRows = Array.isArray(p) ? p : [];
-  } catch (_) {}
+  } catch (_) { }
 
   const getTs = (sa) => sa.received_time || sa.received_at || sa.updated_at || sa.update_at || sa.scanned_at || sa.created_at || sa.timestamp || null;
   const pickLatestTs = (a, b) => {
@@ -3825,7 +3825,7 @@ export const getAllScanAppEntries = async (options = {}) => {
     let items = [];
     try {
       items = p.items ? (typeof p.items === 'string' ? JSON.parse(p.items) : p.items) : [];
-    } catch (_) {}
+    } catch (_) { }
     const totalOrdered = Array.isArray(items) ? items.reduce((s, it) => s + (parseFloat(it?.qty || it?.quantity || 0) || 0), 0) : 0;
     const entry = ensureEntry(poNum, {
       id: `po-${poNum}`,
@@ -4351,7 +4351,7 @@ export const upsertZipOrder = async (lotNo, data, rawPayload, extraFields = {}) 
   const plZipTypes = JSON.stringify(data.placementZipTypes || {});
   const zipSel = JSON.stringify(data.zipSelections || {});
   const zipQuality = JSON.stringify(data.zipQualityData || []);
-  
+
   const garmentType = data.garmentType || extraFields.Garment_Type || extraFields.garmentType || cutRow.Garment_Type || designRow.category || '';
   const style = data.style || extraFields.Style || extraFields.style || cutRow.Style || designRow.style || '';
   const fabric = data.fabric || extraFields.Fabric || extraFields.fabric || cutRow.Fabric || designRow.fabricType || '';
@@ -4410,7 +4410,7 @@ export const updateDooriPayload = async (lotNo, data) => {
   let doriPayloadObj = {};
   try {
     doriPayloadObj = typeof data.dori_payload === 'string' ? JSON.parse(data.dori_payload) : (data.dori_payload || {});
-  } catch (_) {}
+  } catch (_) { }
 
   const supervisor = data.Supervisor || data.supervisor || doriPayloadObj.supervisor || cutRow.Supervisor || '';
   const supplierName = data.Supplier_Name || data.supplier || doriPayloadObj.supplier || '';
