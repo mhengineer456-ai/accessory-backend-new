@@ -4581,7 +4581,7 @@ app.get('/api/cutting/:lotNo', async (req, res) => {
                     updated_at = CURRENT_TIMESTAMP
                    WHERE id = ?`,
                   [sheetQty, sheetStyle.substring(0, 255), sheetFabric.substring(0, 255), sheetBrand.substring(0, 255), sheetParty.substring(0, 255), sheetSizes.substring(0, 255), headerResult.header.id]
-                ).catch(() => {});
+                ).catch(() => { });
               }
 
               const nowIso = new Date().toISOString();
