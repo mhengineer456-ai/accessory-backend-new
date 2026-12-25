@@ -43,6 +43,8 @@ import {
   getSetting,
   setSetting,
   getAllIssueLogs,
+  logSystemActivity,
+  getSystemActivityLogs,
   createIssueLog,
   getCuttingHeaderOnlyByLot,
   getCuttingMatrixByLot,
@@ -257,6 +259,112 @@ app.use((req, res, next) => {
     const duration = (performance.now() - startTime).toFixed(2);
     metricsTracker.recordRequest(req.method, req.path, res.statusCode, duration);
   });
+  next();
+});
+
+// ── Automatic All-Panel Audit & Change Logger Middleware ────────────────────
+function resolveAuditPanelFromPath(reqPath) {
+  const p = String(reqPath || '').toLowerCase();
+  if (p.startsWith('/designs')) return { panel: 'Design Panel', entityType: 'LOT_BOM' };
+  if (p.startsWith('/materials')) return { panel: 'Stock Accessories', entityType: 'MATERIAL' };
+  if (p.startsWith('/weight-capture')) return { panel: 'Material Add', entityType: 'INWARD' };
+  if (p.startsWith('/issue-logs')) return { panel: 'Material Issue', entityType: 'ISSUE' };
+  if (p.startsWith('/extra-material-issues')) return { panel: 'Extra Material Issue', entityType: 'EXTRA_ISSUE' };
+  if (p.startsWith('/returns')) return { panel: 'Return Material', entityType: 'RETURN' };
+  if (p.startsWith('/transfers')) return { panel: 'Material Transfer', entityType: 'TRANSFER' };
+  if (p.startsWith('/rgp')) return { panel: 'Returnable Gate Pass', entityType: 'RGP' };
+  if (p.startsWith('/pos')) return { panel: 'Generate PO', entityType: 'PO' };
+  if (p.startsWith('/zip-orders')) return { panel: 'Zip Purcharge Orders', entityType: 'ZIP_PO' };
+  if (p.startsWith('/doori-orders') || p.startsWith('/dori-orders')) return { panel: 'Dori Purcharge Orders', entityType: 'DORI_PO' };
+  if (p.startsWith('/cone-item-codes')) return { panel: 'Yarn Item Code Master', entityType: 'YARN_CODE' };
+  if (p.startsWith('/cone-purchases') || p.startsWith('/cone-material-add')) return { panel: 'Yarn Material Add', entityType: 'YARN_INWARD' };
+  if (p.startsWith('/cone-issues')) return { panel: 'Issue Yarn', entityType: 'YARN_ISSUE' };
+  if (p.startsWith('/cone-returns')) return { panel: 'Yarn Material Return', entityType: 'YARN_RETURN' };
+  if (p.startsWith('/item-codes')) return { panel: 'Item Code Generator', entityType: 'ITEM_CODE' };
+  if (p.startsWith('/vendors')) return { panel: 'Vendors', entityType: 'VENDOR' };
+  if (p.startsWith('/locations')) return { panel: 'Warehouse Locations', entityType: 'LOCATION' };
+  if (p.startsWith('/settings')) return { panel: 'Setting', entityType: 'SETTING' };
+  if (p.startsWith('/approvals')) return { panel: 'Approval Queue', entityType: 'APPROVAL' };
+  if (p.startsWith('/users')) return { panel: 'User Management', entityType: 'USER' };
+  if (p.startsWith('/scans') || p.startsWith('/scan-app')) return { panel: 'Scanner Log', entityType: 'SCAN' };
+  if (p.startsWith('/sync') || p.includes('google-sheet')) return { panel: 'Google Sheet Sync', entityType: 'SYNC' };
+  return { panel: 'System', entityType: 'API' };
+}
+
+function sanitizeAuditPayload(body) {
+  if (!body || typeof body !== 'object') return null;
+  const skipKeys = new Set(['password', 'otp', 'token', 'image', 'photo', 'imageData', 'fileData', 'pdfBase64']);
+  if (Array.isArray(body)) {
+    return { itemCount: body.length };
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(body)) {
+    if (skipKeys.has(k)) continue;
+    if (typeof v === 'string' && v.length > 300) {
+      out[k] = v.slice(0, 300) + '...';
+    } else if (Array.isArray(v)) {
+      out[k] = `[${v.length} items]`;
+    } else if (v && typeof v === 'object') {
+      out[k] = `{${Object.keys(v).slice(0, 8).join(', ')}}`;
+    } else {
+      out[k] = v;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+app.use('/api', (req, res, next) => {
+  const method = req.method.toUpperCase();
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) return next();
+  const p = String(req.path || '').toLowerCase();
+  if (
+    p.startsWith('/activity-logs') ||
+    p.startsWith('/auth/') ||
+    p.startsWith('/pos/check-items-eligibility') ||
+    p.startsWith('/designs/check-')
+  ) {
+    return next();
+  }
+
+  res.on('finish', () => {
+    if (res.statusCode < 200 || res.statusCode >= 400) return;
+    const { panel, entityType } = resolveAuditPanelFromPath(req.path);
+    const body = (req.body && typeof req.body === 'object') ? req.body : {};
+
+    let action = method === 'POST' ? 'CREATED' : method === 'DELETE' ? 'DELETED' : 'UPDATED';
+    if (p.includes('/approve')) action = 'APPROVED';
+    else if (p.includes('/reject')) action = 'REJECTED';
+    else if (p.includes('/status')) action = 'STATUS_CHANGED';
+    else if (p.includes('/sync')) action = 'SYNCED';
+
+    const pathSegments = req.path.split('/').filter(Boolean);
+    const entityId = String(
+      body.poNumber || body.rgpNo || body.lotNo || body.lotId || body.itemCode ||
+      body.cone_item_code || body.issue_no || body.return_no || body.id || body.key ||
+      (pathSegments.length > 1 ? pathSegments[1] : '') || ''
+    ).slice(0, 150);
+
+    const actorName = String(
+      req.headers['x-user-name'] || body.actorName || body.createdBy || body.operator ||
+      body.storeIncharge || body.preparedBy || body.issuedBy || body.receivedBy || body.updatedBy || 'System'
+    ).trim();
+    const actorRole = String(req.headers['x-user-role'] || '').trim();
+    const details = `${method} ${req.originalUrl}${entityId ? ` (Ref: ${entityId})` : ''}${body.status ? ` → Status: ${body.status}` : ''}`;
+
+    logSystemActivity({
+      panel,
+      tab: req.headers['x-active-tab'] ? String(req.headers['x-active-tab']) : '',
+      action,
+      entityType,
+      entityId,
+      actorName,
+      actorRole,
+      details,
+      changesJson: sanitizeAuditPayload(body),
+      ipAddress: req.ip || ''
+    });
+  });
+
   next();
 });
 
@@ -3031,7 +3139,7 @@ app.get('/api/next-po-number', async (req, res) => {
     } else if (type === 'doori' || type === 'dori') {
       nextPo = await getNextPoNumber('doori');
     } else {
-      nextPo = await getNextGeneralPoNumber();
+      nextPo = await getNextGeneralPoNumber(req.query.year || req.query.date);
     }
     res.status(200).json({ nextPoNumber: nextPo, poNumber: nextPo });
   } catch (err) {
@@ -3313,6 +3421,46 @@ app.get('/api/design-history', async (req, res) => {
   } catch (err) {
     console.error('API GET /api/design-history error:', err.message);
     res.status(500).json({ error: 'Failed to retrieve history logs.' });
+  }
+});
+
+// GET all-panel system activity & change logs
+app.get('/api/activity-logs', async (req, res) => {
+  try {
+    const logs = await getSystemActivityLogs({
+      panel: req.query.panel,
+      action: req.query.action,
+      actor: req.query.actor,
+      search: req.query.search,
+      limit: req.query.limit
+    });
+    res.status(200).json(logs);
+  } catch (err) {
+    console.error('API GET /api/activity-logs error:', err.message);
+    res.status(500).json({ error: 'Failed to retrieve activity logs.' });
+  }
+});
+
+// POST client-side activity log (tab shifts, checks, exports, UI actions)
+app.post('/api/activity-logs', async (req, res) => {
+  try {
+    const b = req.body || {};
+    await logSystemActivity({
+      panel: b.panel || 'System',
+      tab: b.tab || '',
+      action: b.action || 'TAB_SHIFT',
+      entityType: b.entityType || 'NAVIGATION',
+      entityId: b.entityId || '',
+      actorName: b.actorName || req.headers['x-user-name'] || 'User',
+      actorRole: b.actorRole || req.headers['x-user-role'] || '',
+      details: b.details || '',
+      changesJson: b.changesJson || null,
+      ipAddress: req.ip || ''
+    });
+    res.status(201).json({ success: true });
+  } catch (err) {
+    console.error('API POST /api/activity-logs error:', err.message);
+    res.status(500).json({ error: 'Failed to save activity log.' });
   }
 });
 
@@ -3650,7 +3798,7 @@ app.get('/api/materials/traceability', async (req, res) => {
 // GET next unique sequential PO number
 app.get('/api/pos/next-number', async (req, res) => {
   try {
-    const nextPoNumber = await getNextGeneralPoNumber();
+    const nextPoNumber = await getNextGeneralPoNumber(req.query.year || req.query.date);
     res.status(200).json({ success: true, nextPoNumber });
   } catch (err) {
     console.error('API GET /api/pos/next-number error:', err.message);

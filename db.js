@@ -491,6 +491,26 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
     details     TEXT
   )`);
 
+  // System-Wide Activity & Audit Logs (All Panels: Tab Shifts, Changes, Checks)
+  await pool.execute(`CREATE TABLE IF NOT EXISTS system_activity_logs (
+    id          INT PRIMARY KEY AUTO_INCREMENT,
+    panel       VARCHAR(120) NOT NULL,
+    tab         VARCHAR(120) DEFAULT '',
+    action      VARCHAR(80) NOT NULL,
+    entityType  VARCHAR(80) DEFAULT '',
+    entityId    VARCHAR(150) DEFAULT '',
+    actorName   VARCHAR(120) DEFAULT 'System',
+    actorRole   VARCHAR(60) DEFAULT '',
+    details     TEXT,
+    changesJson LONGTEXT,
+    ipAddress   VARCHAR(64) DEFAULT '',
+    createdAt   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_sal_panel (panel),
+    INDEX idx_sal_action (action),
+    INDEX idx_sal_actor (actorName),
+    INDEX idx_sal_created (createdAt)
+  )`);
+
   // Scans Log
   await pool.execute(`CREATE TABLE IF NOT EXISTS scans (
     id             INT PRIMARY KEY AUTO_INCREMENT,
@@ -2555,6 +2575,8 @@ const loadPoLotMaterialEntries = async () => {
       const normDesc = normalizePoMaterialToken(rawDesc);
       const rawItemCat = String(itm?.department || itm?.dept || '').trim();
       const normItemCat = normalizePoMaterialToken(rawItemCat);
+      const rawShade = String(itm?.shade || itm?.color || '').trim();
+      const normShade = rawShade.toLowerCase().replace(/\s+/g, ' ');
       if (!normDesc && !normItemCat) return;
       const itemLots = splitPoLotTokens(itm?.lotNo || itm?.lotNumber || '');
       const effectiveLots = itemLots.length > 0 ? itemLots : Array.from(headerLots);
@@ -2563,6 +2585,8 @@ const loadPoLotMaterialEntries = async () => {
         entries.push({
           lotKey,
           normMat: normDesc,
+          normItemCat,
+          normShade,
           normItemCat,
           materialName: rawDesc || rawItemCat,
           itemCategory: rawItemCat,
@@ -2734,15 +2758,23 @@ export const checkPoItemsEligibility = async (po) => {
     const normDesc = normalizePoMaterialToken(rawDesc);
     const rawItemCat = String(itm?.department || itm?.dept || '').trim();
     const normItemCat = normalizePoMaterialToken(rawItemCat);
+    const rawShade = String(itm?.shade || itm?.color || '').trim();
+    const normShade = rawShade.toLowerCase().replace(/\s+/g, ' ');
     if (!normDesc && !normItemCat) return;
     const itemLots = splitPoLotTokens(itm?.lotNo || itm?.lotNumber || '');
     const effLots = itemLots.length > 0 ? itemLots : Array.from(headerLots);
     effLots.forEach(lotKey => {
       if (!lotKey) return;
-      const key = `${lotKey}||${normItemCat}||${normDesc}`;
+      const key = `${lotKey}||${normItemCat}||${normDesc}||${normShade}`;
       if (seenLocal.has(key)) return;
       seenLocal.add(key);
-      pairsToCheck.push({ lotKey, normDesc, normItemCat, label: rawItemCat || rawDesc });
+      pairsToCheck.push({
+        lotKey,
+        normDesc,
+        normItemCat,
+        normShade,
+        label: rawShade ? `${rawItemCat || rawDesc} [${rawShade}]` : (rawItemCat || rawDesc)
+      });
     });
   });
 
@@ -2765,6 +2797,7 @@ export const checkPoItemsEligibility = async (po) => {
     const matches = entries.filter(e =>
       e.lotKey === pair.lotKey &&
       (!poNumNorm || e.poNumber.toLowerCase() !== poNumNorm) &&
+      String(e.normShade || '') === pair.normShade &&
       (
         (pair.normItemCat && e.normItemCat && e.normItemCat === pair.normItemCat) ||
         (pair.normDesc && e.normDesc && e.normDesc === pair.normDesc)
@@ -2827,9 +2860,9 @@ export const createPO = async (po) => {
   const itemsJson = po.items ? (typeof po.items === 'string' ? po.items : JSON.stringify(po.items)) : '[]';
   let cleanPo = (po.poNumber || '').trim();
 
-  // If no PO number provided, generate next starting from 11000
+  // If no PO number provided, generate next year-based PO/YYYY/N
   if (!cleanPo) {
-    cleanPo = await getNextGeneralPoNumber();
+    cleanPo = await getNextGeneralPoNumber(po.date);
   }
 
   // Check if a record with this exact poNumber already exists to prevent duplicate rows
@@ -3426,6 +3459,98 @@ export const getAllHistory = async () => {
   return rows;
 };
 
+let activityLogTableEnsured = false;
+async function ensureActivityLogTable() {
+  if (activityLogTableEnsured) return;
+  await pool.execute(`CREATE TABLE IF NOT EXISTS system_activity_logs (
+    id          INT PRIMARY KEY AUTO_INCREMENT,
+    panel       VARCHAR(120) NOT NULL,
+    tab         VARCHAR(120) DEFAULT '',
+    action      VARCHAR(80) NOT NULL,
+    entityType  VARCHAR(80) DEFAULT '',
+    entityId    VARCHAR(150) DEFAULT '',
+    actorName   VARCHAR(120) DEFAULT 'System',
+    actorRole   VARCHAR(60) DEFAULT '',
+    details     TEXT,
+    changesJson LONGTEXT,
+    ipAddress   VARCHAR(64) DEFAULT '',
+    createdAt   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_sal_panel (panel),
+    INDEX idx_sal_action (action),
+    INDEX idx_sal_actor (actorName),
+    INDEX idx_sal_created (createdAt)
+  )`).catch(() => { });
+  activityLogTableEnsured = true;
+}
+
+export const logSystemActivity = async ({
+  panel = 'System',
+  tab = '',
+  action = 'UPDATED',
+  entityType = '',
+  entityId = '',
+  actorName = 'System',
+  actorRole = '',
+  details = '',
+  changesJson = null,
+  ipAddress = ''
+} = {}) => {
+  try {
+    await ensureActivityLogTable();
+    const serializedChanges = changesJson == null
+      ? null
+      : (typeof changesJson === 'string' ? changesJson : JSON.stringify(changesJson));
+    await pool.execute(
+      `INSERT INTO system_activity_logs
+        (panel, tab, action, entityType, entityId, actorName, actorRole, details, changesJson, ipAddress)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        String(panel || 'System').slice(0, 120),
+        String(tab || '').slice(0, 120),
+        String(action || 'UPDATED').toUpperCase().slice(0, 80),
+        String(entityType || '').slice(0, 80),
+        String(entityId || '').slice(0, 150),
+        String(actorName || 'System').slice(0, 120),
+        String(actorRole || '').slice(0, 60),
+        String(details || ''),
+        serializedChanges,
+        String(ipAddress || '').slice(0, 64)
+      ]
+    );
+  } catch (err) {
+    console.warn('logSystemActivity warning:', err.message);
+  }
+};
+
+export const getSystemActivityLogs = async ({ panel, action, actor, search, limit = 500 } = {}) => {
+  await ensureActivityLogTable();
+  const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 500, 1), 2000);
+  const where = [];
+  const params = [];
+
+  if (panel && panel !== 'all') {
+    where.push('panel = ?');
+    params.push(panel);
+  }
+  if (action && action !== 'all') {
+    where.push('UPPER(action) = UPPER(?)');
+    params.push(action);
+  }
+  if (actor && actor !== 'all') {
+    where.push('LOWER(actorName) LIKE ?');
+    params.push(`%${String(actor).toLowerCase()}%`);
+  }
+  if (search && String(search).trim()) {
+    const q = `%${String(search).trim().toLowerCase()}%`;
+    where.push('(LOWER(panel) LIKE ? OR LOWER(tab) LIKE ? OR LOWER(action) LIKE ? OR LOWER(entityId) LIKE ? OR LOWER(actorName) LIKE ? OR LOWER(details) LIKE ?)');
+    params.push(q, q, q, q, q, q);
+  }
+
+  const sql = `SELECT * FROM system_activity_logs${where.length ? ' WHERE ' + where.join(' AND ') : ''} ORDER BY id DESC LIMIT ${safeLimit}`;
+  const [rows] = await pool.execute(sql, params);
+  return rows;
+};
+
 // ── PO Number counter (atomic, stored in settings) ──────────────────────────
 export const getNextPoNumber = async (type, options = {}) => {
   // Without Lot sequences: elastic-w/o-1, bone-w/o-1, tape-w/o-1, other-w/o-1 (strict sequential auto-increment)
@@ -3561,26 +3686,50 @@ export const getNextPoNumber = async (type, options = {}) => {
   }
 };
 
-export const getNextGeneralPoNumber = async () => {
+export const parsePoYear = (yearOrDate) => {
+  if (typeof yearOrDate === 'number' && yearOrDate >= 2000 && yearOrDate <= 2100) {
+    return yearOrDate;
+  }
+  const s = String(yearOrDate || '').trim();
+  if (/^\d{4}$/.test(s)) {
+    const y = parseInt(s, 10);
+    if (y >= 2000 && y <= 2100) return y;
+  }
+  const isoMatch = s.match(/^(\d{4})[-/]/);
+  if (isoMatch) {
+    const y = parseInt(isoMatch[1], 10);
+    if (y >= 2000 && y <= 2100) return y;
+  }
+  const dmyMatch = s.match(/[-/](\d{4})(?:\s|$)/);
+  if (dmyMatch) {
+    const y = parseInt(dmyMatch[1], 10);
+    if (y >= 2000 && y <= 2100) return y;
+  }
+  return new Date().getFullYear();
+};
+
+export const getNextGeneralPoNumber = async (yearOrDate = null) => {
+  const targetYear = parsePoYear(yearOrDate);
   try {
     const [rows] = await pool.execute('SELECT poNumber FROM purchase_orders');
 
-    let maxNum = 11000;
+    let maxSeq = 0;
     for (const r of rows) {
       if (!r.poNumber) continue;
-      const match = String(r.poNumber).match(/PO-?(\d+)/i) || String(r.poNumber).match(/^(\d{5})$/);
+      const match = String(r.poNumber).trim().match(/^PO\/(\d{4})\/(\d+)$/i);
       if (match) {
-        const n = parseInt(match[1], 10);
-        if (n >= 11000 && n < 12000 && n > maxNum) {
-          maxNum = n;
+        const y = parseInt(match[1], 10);
+        const seq = parseInt(match[2], 10);
+        if (y === targetYear && seq > maxSeq) {
+          maxSeq = seq;
         }
       }
     }
 
-    return `PO-${maxNum + 1}`;
+    return `PO/${targetYear}/${maxSeq + 1}`;
   } catch (err) {
     console.error('Error generating next PO number:', err);
-    return `PO-11001`;
+    return `PO/${targetYear}/1`;
   }
 };
 
@@ -3610,7 +3759,7 @@ function detectScanModuleType(referenceNo, scanType, materialName) {
   if (st.startsWith('rgp') || ref.startsWith('RGP-')) return 'RGP';
   if (ref.startsWith('ZIP-PO-') || mat.includes('zip')) return 'ZIP';
   if (ref.startsWith('DORI-PO-') || mat.includes('dori')) return 'DORI';
-  if (ref.startsWith('PO-') || st.includes('store')) return 'PO';
+  if (ref.startsWith('PO-') || ref.startsWith('PO/') || st.includes('store')) return 'PO';
   return 'GENERAL';
 }
 
