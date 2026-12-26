@@ -77,9 +77,6 @@ import {
   createRgp,
   getRgpByNo,
   getAllRgps,
-  createRgpDyeing,
-  getRgpDyeingByNo,
-  getAllRgpDyeing,
   getUndesignedCuttingLots,
   getAllWarehouseLocations,
   createWarehouseLocation,
@@ -5344,7 +5341,8 @@ app.post('/api/rgp', async (req, res) => {
     res.status(201).json({ message: 'RGP saved successfully to database!' });
   } catch (err) {
     console.error('API POST /api/rgp error:', err.message);
-    res.status(500).json({ error: 'Failed to save RGP.' });
+    const status = err.statusCode === 409 ? 409 : 500;
+    res.status(status).json({ error: err.message || 'Failed to save RGP.' });
   }
 });
 
@@ -5371,46 +5369,6 @@ app.get('/api/rgp/:rgpNo', async (req, res) => {
   } catch (err) {
     console.error('API GET /api/rgp/:rgpNo error:', err.message);
     res.status(500).json({ error: 'Failed to retrieve RGP.' });
-  }
-});
-
-// ── RGP Dyeing API Endpoints (dedicated rgp_dyeing table) ────────────────────
-
-app.post('/api/rgp-dyeing', async (req, res) => {
-  try {
-    const rgpData = req.body;
-    if (!rgpData.rgpNo || !rgpData.vendor || !rgpData.date) {
-      return res.status(400).json({ error: 'RGP Number, Vendor, and Date are required.' });
-    }
-    await createRgpDyeing(rgpData);
-    res.status(201).json({ message: 'RGP Dyeing saved successfully to rgp_dyeing table!' });
-  } catch (err) {
-    console.error('API POST /api/rgp-dyeing error:', err.message);
-    const status = err.statusCode === 409 ? 409 : 500;
-    res.status(status).json({ error: err.message || 'Failed to save RGP Dyeing.' });
-  }
-});
-
-app.get('/api/rgp-dyeing', async (req, res) => {
-  try {
-    const rows = await getAllRgpDyeing();
-    res.status(200).json(rows);
-  } catch (err) {
-    console.error('API GET /api/rgp-dyeing error:', err.message);
-    res.status(500).json({ error: 'Failed to retrieve RGP Dyeing records.' });
-  }
-});
-
-app.get('/api/rgp-dyeing/:rgpNo', async (req, res) => {
-  try {
-    const row = await getRgpDyeingByNo(req.params.rgpNo);
-    if (!row) {
-      return res.status(404).json({ error: 'RGP Dyeing entry not found.' });
-    }
-    res.status(200).json(row);
-  } catch (err) {
-    console.error('API GET /api/rgp-dyeing/:rgpNo error:', err.message);
-    res.status(500).json({ error: 'Failed to retrieve RGP Dyeing entry.' });
   }
 });
 
