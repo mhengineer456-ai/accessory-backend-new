@@ -77,6 +77,8 @@ import {
   createRgp,
   getRgpByNo,
   getAllRgps,
+  createRgpDyeingIssue,
+  getAllRgpDyeingIssues,
   getUndesignedCuttingLots,
   getAllWarehouseLocations,
   createWarehouseLocation,
@@ -5369,6 +5371,32 @@ app.get('/api/rgp/:rgpNo', async (req, res) => {
   } catch (err) {
     console.error('API GET /api/rgp/:rgpNo error:', err.message);
     res.status(500).json({ error: 'Failed to retrieve RGP.' });
+  }
+});
+
+// ── RGP Dyeing Issue Endpoints (rgp_dyeing_issue table) ──────────────────────
+
+app.get('/api/rgp-dyeing-issues', async (req, res) => {
+  try {
+    const rows = await getAllRgpDyeingIssues();
+    res.status(200).json(rows);
+  } catch (err) {
+    console.error('API GET /api/rgp-dyeing-issues error:', err.message);
+    res.status(500).json({ error: 'Failed to retrieve RGP dyeing issues.' });
+  }
+});
+
+app.post('/api/rgp-dyeing-issues', async (req, res) => {
+  try {
+    const issue = req.body;
+    if (!issue.slipId || !issue.rgpNo || !issue.receiverName || !(Number(issue.qty) > 0)) {
+      return res.status(400).json({ error: 'Slip ID, RGP No, Receiver Name, and positive Qty are required.' });
+    }
+    await createRgpDyeingIssue(issue);
+    res.status(201).json({ message: 'RGP dyeing issue saved to rgp_dyeing_issue table!' });
+  } catch (err) {
+    console.error('API POST /api/rgp-dyeing-issues error:', err.message);
+    res.status(500).json({ error: 'Failed to save RGP dyeing issue.' });
   }
 });
 

@@ -222,7 +222,7 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
   }
 
   // Fast-path: skip 175+ DDL/migration round-trips if this schema version is already initialized
-  const SCHEMA_INIT_VERSION = '2026-12-26-rgp-dyeing-v1';
+  const SCHEMA_INIT_VERSION = '2026-12-26-rgp-dyeing-issue-v1';
   try {
     const [[vRow]] = await pool.execute(
       "SELECT setting_value FROM settings WHERE setting_key = 'schema_init_version' LIMIT 1"
@@ -704,6 +704,24 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
   try { await pool.execute(`ALTER TABLE rgp ADD COLUMN material_return_scanned_at VARCHAR(100) DEFAULT ''`); } catch (_) { }
   try { await pool.execute(`ALTER TABLE rgp ADD COLUMN gate_entry_scanned VARCHAR(255) DEFAULT ''`); } catch (_) { }
   try { await pool.execute(`ALTER TABLE rgp ADD COLUMN gate_entry_scanned_at VARCHAR(100) DEFAULT ''`); } catch (_) { }
+
+  // RGP Dyeing Issue Table
+  await pool.execute(`CREATE TABLE IF NOT EXISTS rgp_dyeing_issue (
+    id          INT PRIMARY KEY AUTO_INCREMENT,
+    slipId      VARCHAR(100) NOT NULL UNIQUE,
+    rgpNo       VARCHAR(100) NOT NULL,
+    lotNo       VARCHAR(255) DEFAULT '',
+    itemName    VARCHAR(500) DEFAULT '',
+    vendor      VARCHAR(255) DEFAULT '',
+    receiverName VARCHAR(255) NOT NULL,
+    department  VARCHAR(100) DEFAULT '',
+    qty         DECIMAL(12, 2) NOT NULL DEFAULT 0,
+    totalRgpQty DECIMAL(12, 2) DEFAULT 0,
+    date        VARCHAR(100) NOT NULL,
+    remarks     TEXT,
+    issuedBy    VARCHAR(255) DEFAULT '',
+    createdAt   TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  )`);
 
   // Old RGP (Historical Returnable Gate Pass Archive synced from Google Sheets)
   await pool.execute(`CREATE TABLE IF NOT EXISTS old_rgp (
@@ -1274,7 +1292,7 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
   try {
     await pool.execute(
       "INSERT INTO settings (setting_key, setting_value) VALUES ('schema_init_version', ?) ON DUPLICATE KEY UPDATE setting_value = ?",
-      ['2026-12-26-rgp-dyeing-v1', '2026-12-26-rgp-dyeing-v1']
+      ['2026-12-26-rgp-dyeing-issue-v1', '2026-12-26-rgp-dyeing-issue-v1']
     );
   } catch (_) { }
 
@@ -4790,6 +4808,72 @@ export const getAllRgps = async () => {
     }
     return { ...r, entries };
   });
+};
+
+let rgpDyeingIssueTableReady = false;
+const ensureRgpDyeingIssueTable = async () => {
+  if (rgpDyeingIssueTableReady) return;
+  await pool.execute(`CREATE TABLE IF NOT EXISTS rgp_dyeing_issue (
+    id          INT PRIMARY KEY AUTO_INCREMENT,
+    slipId      VARCHAR(100) NOT NULL UNIQUE,
+    rgpNo       VARCHAR(100) NOT NULL,
+    lotNo       VARCHAR(255) DEFAULT '',
+    itemName    VARCHAR(500) DEFAULT '',
+    vendor      VARCHAR(255) DEFAULT '',
+    receiverName VARCHAR(255) NOT NULL,
+    department  VARCHAR(100) DEFAULT '',
+    qty         DECIMAL(12, 2) NOT NULL DEFAULT 0,
+    totalRgpQty DECIMAL(12, 2) DEFAULT 0,
+    date        VARCHAR(100) NOT NULL,
+    remarks     TEXT,
+    issuedBy    VARCHAR(255) DEFAULT '',
+    createdAt   TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  )`);
+  rgpDyeingIssueTableReady = true;
+};
+
+export const createRgpDyeingIssue = async (issue) => {
+  await ensureRgpDyeingIssueTable();
+  await pool.execute(
+    `INSERT INTO rgp_dyeing_issue
+      (slipId, rgpNo, lotNo, itemName, vendor, receiverName, department, qty, totalRgpQty, date, remarks, issuedBy)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE
+      rgpNo=VALUES(rgpNo), lotNo=VALUES(lotNo), itemName=VALUES(itemName), vendor=VALUES(vendor),
+      receiverName=VALUES(receiverName), department=VALUES(department), qty=VALUES(qty),
+      totalRgpQty=VALUES(totalRgpQty), date=VALUES(date), remarks=VALUES(remarks), issuedBy=VALUES(issuedBy)`,
+    [
+      issue.slipId, issue.rgpNo, issue.lotNo || '', issue.itemName || '', issue.vendor || '',
+      issue.receiverName, issue.department || '', Number(issue.qty) || 0, Number(issue.totalRgpQty) || 0,
+      issue.date, issue.remarks || '', issue.issuedBy || ''
+    ]
+  );
+};
+
+export const getAllRgpDyeingIssues = async () => {
+  await ensureRgpDyeingIssueTable();
+  const [rows] = await pool.execute('SELECT * FROM rgp_dyeing_issue ORDER BY id DESC');
+  if (rows.length === 0) {
+    // One-time migration from settings.rgp_dyeing_issue_logs if any exist
+    try {
+      const [[sRow]] = await pool.execute(
+        "SELECT setting_value FROM settings WHERE setting_key = 'rgp_dyeing_issue_logs' LIMIT 1"
+      );
+      if (sRow?.setting_value) {
+        const parsed = typeof sRow.setting_value === 'string' ? JSON.parse(sRow.setting_value) : sRow.setting_value;
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          for (const item of [...parsed].reverse()) {
+            if (item?.slipId && item?.rgpNo && item?.receiverName) {
+              await createRgpDyeingIssue(item).catch(() => {});
+            }
+          }
+          const [migrated] = await pool.execute('SELECT * FROM rgp_dyeing_issue ORDER BY id DESC');
+          return migrated;
+        }
+      }
+    } catch (_) {}
+  }
+  return rows;
 };
 
 export const ensureCuttingSchema = async () => {
