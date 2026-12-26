@@ -222,7 +222,7 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
   }
 
   // Fast-path: skip 175+ DDL/migration round-trips if this schema version is already initialized
-  const SCHEMA_INIT_VERSION = '2026-11-28-v3';
+  const SCHEMA_INIT_VERSION = '2026-12-26-rgp-dyeing-v1';
   try {
     const [[vRow]] = await pool.execute(
       "SELECT setting_value FROM settings WHERE setting_key = 'schema_init_version' LIMIT 1"
@@ -704,6 +704,28 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
   try { await pool.execute(`ALTER TABLE rgp ADD COLUMN material_return_scanned_at VARCHAR(100) DEFAULT ''`); } catch (_) { }
   try { await pool.execute(`ALTER TABLE rgp ADD COLUMN gate_entry_scanned VARCHAR(255) DEFAULT ''`); } catch (_) { }
   try { await pool.execute(`ALTER TABLE rgp ADD COLUMN gate_entry_scanned_at VARCHAR(100) DEFAULT ''`); } catch (_) { }
+
+  // Dedicated RGP Dyeing Table
+  await pool.execute(`CREATE TABLE IF NOT EXISTS rgp_dyeing (
+    id                 INT PRIMARY KEY AUTO_INCREMENT,
+    rgpNo              VARCHAR(100) NOT NULL UNIQUE,
+    date               VARCHAR(100) NOT NULL,
+    vendor             VARCHAR(255) NOT NULL,
+    lotNo              VARCHAR(255) DEFAULT '',
+    dyeingItemName     VARCHAR(500) DEFAULT '',
+    department         VARCHAR(100) DEFAULT 'Dyeing',
+    purpose            VARCHAR(255) DEFAULT 'Dyeing',
+    expectedReturnDate VARCHAR(100) DEFAULT '',
+    vehicleNo          VARCHAR(100) DEFAULT '',
+    preparedBy         VARCHAR(255) DEFAULT '',
+    authorizedBy       VARCHAR(255) DEFAULT '',
+    remarks            TEXT,
+    entries            LONGTEXT,
+    status             VARCHAR(50) DEFAULT 'Dispatched',
+    createdAt          TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  )`);
+  try { await pool.execute(`ALTER TABLE rgp_dyeing ADD COLUMN lotNo VARCHAR(255) DEFAULT ''`); } catch (_) { }
+  try { await pool.execute(`ALTER TABLE rgp_dyeing ADD COLUMN dyeingItemName VARCHAR(500) DEFAULT ''`); } catch (_) { }
 
   // Old RGP (Historical Returnable Gate Pass Archive synced from Google Sheets)
   await pool.execute(`CREATE TABLE IF NOT EXISTS old_rgp (
@@ -1274,7 +1296,7 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
   try {
     await pool.execute(
       "INSERT INTO settings (setting_key, setting_value) VALUES ('schema_init_version', ?) ON DUPLICATE KEY UPDATE setting_value = ?",
-      ['2026-11-28-v3', '2026-11-28-v3']
+      ['2026-12-26-rgp-dyeing-v1', '2026-12-26-rgp-dyeing-v1']
     );
   } catch (_) { }
 
@@ -4741,6 +4763,124 @@ export const getRgpByNo = async (rgpNo) => {
 
 export const getAllRgps = async () => {
   const [rows] = await pool.execute('SELECT * FROM rgp ORDER BY id DESC');
+  return rows.map(r => {
+    let entries = [];
+    if (r.entries) {
+      try {
+        entries = typeof r.entries === 'string' ? JSON.parse(r.entries) : r.entries;
+      } catch (_) {
+        entries = [];
+      }
+    }
+    return { ...r, entries };
+  });
+};
+
+let rgpDyeingTableReady = false;
+const ensureRgpDyeingTable = async () => {
+  if (rgpDyeingTableReady) return;
+  await pool.execute(`CREATE TABLE IF NOT EXISTS rgp_dyeing (
+    id                 INT PRIMARY KEY AUTO_INCREMENT,
+    rgpNo              VARCHAR(100) NOT NULL UNIQUE,
+    date               VARCHAR(100) NOT NULL,
+    vendor             VARCHAR(255) NOT NULL,
+    lotNo              VARCHAR(255) DEFAULT '',
+    dyeingItemName     VARCHAR(500) DEFAULT '',
+    department         VARCHAR(100) DEFAULT 'Dyeing',
+    purpose            VARCHAR(255) DEFAULT 'Dyeing',
+    expectedReturnDate VARCHAR(100) DEFAULT '',
+    vehicleNo          VARCHAR(100) DEFAULT '',
+    preparedBy         VARCHAR(255) DEFAULT '',
+    authorizedBy       VARCHAR(255) DEFAULT '',
+    remarks            TEXT,
+    entries            LONGTEXT,
+    status             VARCHAR(50) DEFAULT 'Dispatched',
+    createdAt          TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  )`);
+  try { await pool.execute(`ALTER TABLE rgp_dyeing ADD COLUMN lotNo VARCHAR(255) DEFAULT ''`); } catch (_) { }
+  try { await pool.execute(`ALTER TABLE rgp_dyeing ADD COLUMN dyeingItemName VARCHAR(500) DEFAULT ''`); } catch (_) { }
+  rgpDyeingTableReady = true;
+};
+
+export const createRgpDyeing = async (rgp) => {
+  await ensureRgpDyeingTable();
+  const newEntries = Array.isArray(rgp.entries) ? rgp.entries : [];
+  const norm = (v) => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+
+  // Check for duplicate (lotNo + itemName) combinations in existing rgp_dyeing rows
+  const [existingRows] = await pool.execute('SELECT rgpNo, date, entries FROM rgp_dyeing');
+  const existingMap = new Map();
+  for (const row of existingRows) {
+    if (String(row.rgpNo) === String(rgp.rgpNo)) continue;
+    let parsed = [];
+    try {
+      parsed = typeof row.entries === 'string' ? JSON.parse(row.entries) : (row.entries || []);
+    } catch (_) {
+      parsed = [];
+    }
+    if (Array.isArray(parsed)) {
+      for (const ent of parsed) {
+        const lot = norm(ent.lotNo ?? ent.lot_no ?? ent.lot);
+        const item = norm(ent.itemName ?? ent.item_name ?? ent.description ?? ent.item);
+        if (lot && item && !existingMap.has(`${lot}___${item}`)) {
+          existingMap.set(`${lot}___${item}`, { rgpNo: row.rgpNo, date: row.date });
+        }
+      }
+    }
+  }
+
+  for (const ent of newEntries) {
+    const lot = norm(ent.lotNo ?? ent.lot_no ?? ent.lot);
+    const item = norm(ent.itemName ?? ent.item_name ?? ent.description ?? ent.item);
+    if (lot && item && existingMap.has(`${lot}___${item}`)) {
+      const match = existingMap.get(`${lot}___${item}`);
+      const err = new Error(`Lot ${ent.lotNo} + ${ent.itemName || ent.description} already created in ${match.rgpNo} (${match.date})`);
+      err.statusCode = 409;
+      throw err;
+    }
+  }
+
+  const lotNoCol = Array.from(new Set(newEntries.map(e => String(e.lotNo ?? e.lot_no ?? e.lot ?? '').trim()).filter(Boolean))).join(', ').substring(0, 255) || String(rgp.lotNo || '').trim().substring(0, 255);
+  const dyeingItemNameCol = Array.from(new Set(newEntries.map(e => String(e.itemName ?? e.item_name ?? e.description ?? e.item ?? '').trim()).filter(Boolean))).join(', ').substring(0, 500) || String(rgp.dyeingItemName || '').trim().substring(0, 500);
+
+  const entriesJson = JSON.stringify(newEntries);
+  await pool.execute(
+    `INSERT INTO rgp_dyeing
+      (rgpNo, date, vendor, lotNo, dyeingItemName, department, purpose, expectedReturnDate, vehicleNo, preparedBy, authorizedBy, remarks, entries)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE
+      date=VALUES(date), vendor=VALUES(vendor), lotNo=VALUES(lotNo), dyeingItemName=VALUES(dyeingItemName),
+      department=VALUES(department), purpose=VALUES(purpose), expectedReturnDate=VALUES(expectedReturnDate),
+      vehicleNo=VALUES(vehicleNo), preparedBy=VALUES(preparedBy), authorizedBy=VALUES(authorizedBy),
+      remarks=VALUES(remarks), entries=VALUES(entries)`,
+    [
+      rgp.rgpNo, rgp.date, rgp.vendor, lotNoCol, dyeingItemNameCol,
+      rgp.department || 'Dyeing', rgp.purpose || 'Dyeing',
+      rgp.expectedReturnDate || '', rgp.vehicleNo || '', rgp.preparedBy || '', rgp.authorizedBy || '',
+      rgp.remarks || '', entriesJson
+    ]
+  );
+};
+
+export const getRgpDyeingByNo = async (rgpNo) => {
+  await ensureRgpDyeingTable();
+  const [rows] = await pool.execute('SELECT * FROM rgp_dyeing WHERE rgpNo = ?', [rgpNo]);
+  if (rows.length === 0) return null;
+  const r = rows[0];
+  let entries = [];
+  if (r.entries) {
+    try {
+      entries = typeof r.entries === 'string' ? JSON.parse(r.entries) : r.entries;
+    } catch (_) {
+      entries = [];
+    }
+  }
+  return { ...r, entries };
+};
+
+export const getAllRgpDyeing = async () => {
+  await ensureRgpDyeingTable();
+  const [rows] = await pool.execute('SELECT * FROM rgp_dyeing ORDER BY id DESC');
   return rows.map(r => {
     let entries = [];
     if (r.entries) {

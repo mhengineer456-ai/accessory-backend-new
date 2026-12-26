@@ -30,3 +30,6 @@ CREATE TABLE IF NOT EXISTS weight_capture (
 -- Verify table was created
 SELECT 'weight_capture table created successfully!' AS result;
 DESCRIBE weight_capture;
+
+
+

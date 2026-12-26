@@ -77,6 +77,9 @@ import {
   createRgp,
   getRgpByNo,
   getAllRgps,
+  createRgpDyeing,
+  getRgpDyeingByNo,
+  getAllRgpDyeing,
   getUndesignedCuttingLots,
   getAllWarehouseLocations,
   createWarehouseLocation,
@@ -349,7 +352,30 @@ app.use('/api', (req, res, next) => {
       body.storeIncharge || body.preparedBy || body.issuedBy || body.receivedBy || body.updatedBy || 'System'
     ).trim();
     const actorRole = String(req.headers['x-user-role'] || '').trim();
-    const details = `${method} ${req.originalUrl}${entityId ? ` (Ref: ${entityId})` : ''}${body.status ? ` → Status: ${body.status}` : ''}`;
+    const sanitized = sanitizeAuditPayload(body);
+
+    const summaryParts = [];
+    if (body.vendorName || body.supplierName || body.supplier) summaryParts.push(`Vendor: ${body.vendorName || body.supplierName || body.supplier}`);
+    if (body.materialName || body.cone_material_name || body.itemName) summaryParts.push(`Item: ${body.materialName || body.cone_material_name || body.itemName}`);
+    if (body.pieces || body.qty || body.quantity || body.issue_cone_pcs || body.return_cone_pcs) {
+      summaryParts.push(`Qty: ${body.pieces || body.qty || body.quantity || body.issue_cone_pcs || body.return_cone_pcs}`);
+    }
+    if (body.location || body.storeLocation || body.toLocation) summaryParts.push(`Loc: ${body.location || body.storeLocation || body.toLocation}`);
+    if (body.status) summaryParts.push(`Status: ${body.status}`);
+    if (body.key !== undefined && body.value !== undefined) summaryParts.push(`${body.key} = ${String(body.value).slice(0, 60)}`);
+    if (Array.isArray(body.items)) summaryParts.push(`${body.items.length} item(s)`);
+    if (body.total !== undefined && body.total !== null) summaryParts.push(`Total: ₹${body.total}`);
+    if (summaryParts.length === 0 && sanitized && typeof sanitized === 'object') {
+      const keys = Object.keys(sanitized).slice(0, 4);
+      keys.forEach(k => {
+        const val = sanitized[k];
+        if (val !== '' && val !== null && val !== undefined) {
+          summaryParts.push(`${k}: ${String(val).slice(0, 40)}`);
+        }
+      });
+    }
+
+    const details = `User "${actorName}" ${action.toLowerCase()} in "${panel}"${entityId ? ` (${entityId})` : ''}${summaryParts.length ? ' — ' + summaryParts.join(' • ') : ''}`;
 
     logSystemActivity({
       panel,
@@ -360,7 +386,7 @@ app.use('/api', (req, res, next) => {
       actorName,
       actorRole,
       details,
-      changesJson: sanitizeAuditPayload(body),
+      changesJson: sanitized,
       ipAddress: req.ip || ''
     });
   });
@@ -5345,6 +5371,46 @@ app.get('/api/rgp/:rgpNo', async (req, res) => {
   } catch (err) {
     console.error('API GET /api/rgp/:rgpNo error:', err.message);
     res.status(500).json({ error: 'Failed to retrieve RGP.' });
+  }
+});
+
+// ── RGP Dyeing API Endpoints (dedicated rgp_dyeing table) ────────────────────
+
+app.post('/api/rgp-dyeing', async (req, res) => {
+  try {
+    const rgpData = req.body;
+    if (!rgpData.rgpNo || !rgpData.vendor || !rgpData.date) {
+      return res.status(400).json({ error: 'RGP Number, Vendor, and Date are required.' });
+    }
+    await createRgpDyeing(rgpData);
+    res.status(201).json({ message: 'RGP Dyeing saved successfully to rgp_dyeing table!' });
+  } catch (err) {
+    console.error('API POST /api/rgp-dyeing error:', err.message);
+    const status = err.statusCode === 409 ? 409 : 500;
+    res.status(status).json({ error: err.message || 'Failed to save RGP Dyeing.' });
+  }
+});
+
+app.get('/api/rgp-dyeing', async (req, res) => {
+  try {
+    const rows = await getAllRgpDyeing();
+    res.status(200).json(rows);
+  } catch (err) {
+    console.error('API GET /api/rgp-dyeing error:', err.message);
+    res.status(500).json({ error: 'Failed to retrieve RGP Dyeing records.' });
+  }
+});
+
+app.get('/api/rgp-dyeing/:rgpNo', async (req, res) => {
+  try {
+    const row = await getRgpDyeingByNo(req.params.rgpNo);
+    if (!row) {
+      return res.status(404).json({ error: 'RGP Dyeing entry not found.' });
+    }
+    res.status(200).json(row);
+  } catch (err) {
+    console.error('API GET /api/rgp-dyeing/:rgpNo error:', err.message);
+    res.status(500).json({ error: 'Failed to retrieve RGP Dyeing entry.' });
   }
 });
 
