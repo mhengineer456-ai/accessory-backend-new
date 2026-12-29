@@ -407,7 +407,8 @@ app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
 // ── In-Memory LRU Micro-Cache (Tuned for 512MB Render containers) ──────────
 const MAX_CACHE_ENTRIES = 12;
-const MEMORY_RSS_GUARD_BYTES = 220 * 1024 * 1024; // Clear cache if RSS approaches 220MB
+const MEMORY_RSS_GUARD_BYTES = 280 * 1024 * 1024; // Clear cache if RSS approaches 280MB
+const MEMORY_HEAP_GUARD_BYTES = 220 * 1024 * 1024; // Clear cache if heapUsed approaches 220MB
 const memoryCache = new Map();
 let cacheHits = 0;
 let cacheMisses = 0;
@@ -431,7 +432,8 @@ function getCached(key) {
 }
 
 function setCached(key, data, ttlMs = 30000) {
-  if (process.memoryUsage().rss > MEMORY_RSS_GUARD_BYTES) {
+  const mem = process.memoryUsage();
+  if (mem.rss > MEMORY_RSS_GUARD_BYTES || mem.heapUsed > MEMORY_HEAP_GUARD_BYTES) {
     memoryCache.clear();
     return;
   }
@@ -446,11 +448,11 @@ function setCached(key, data, ttlMs = 30000) {
   });
 }
 
-// Fast 15-second RSS guard to prevent 512MB OOM crashes on Render
+// Fast 15-second RSS & Heap guard to prevent 512MB OOM / heap-limit crashes on Render
 setInterval(() => {
-  const rss = process.memoryUsage().rss;
-  if (rss > MEMORY_RSS_GUARD_BYTES && memoryCache.size > 0) {
-    console.warn(`[Memory Guard] RSS ${(rss / 1024 / 1024).toFixed(1)}MB > 220MB. Clearing ${memoryCache.size} cached entries.`);
+  const mem = process.memoryUsage();
+  if ((mem.rss > MEMORY_RSS_GUARD_BYTES || mem.heapUsed > MEMORY_HEAP_GUARD_BYTES) && memoryCache.size > 0) {
+    console.warn(`[Memory Guard] RSS ${(mem.rss / 1024 / 1024).toFixed(1)}MB / Heap ${(mem.heapUsed / 1024 / 1024).toFixed(1)}MB. Clearing ${memoryCache.size} cached entries.`);
     memoryCache.clear();
   }
 }, 15000);
