@@ -222,7 +222,7 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
   }
 
   // Fast-path: skip 175+ DDL/migration round-trips if this schema version is already initialized
-  const SCHEMA_INIT_VERSION = '2026-12-26-rgp-dyeing-issue-v1';
+  const SCHEMA_INIT_VERSION = '2026-12-28-item-codes-v1';
   try {
     const [[vRow]] = await pool.execute(
       "SELECT setting_value FROM settings WHERE setting_key = 'schema_init_version' LIMIT 1"
@@ -313,16 +313,21 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
 
   // Item Codes Registry Table
   await pool.execute(`CREATE TABLE IF NOT EXISTS item_codes (
-    id           INT AUTO_INCREMENT PRIMARY KEY,
-    item_code    VARCHAR(100) UNIQUE NOT NULL,
-    item_name    VARCHAR(255) NOT NULL,
-    brand        VARCHAR(100),
-    style        VARCHAR(100),
-    category     VARCHAR(100),
-    uom          VARCHAR(50) DEFAULT 'PCS',
-    rate         DOUBLE DEFAULT 0,
-    created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    id              INT AUTO_INCREMENT PRIMARY KEY,
+    item_code       VARCHAR(100) UNIQUE NOT NULL,
+    item_name       VARCHAR(255) NOT NULL,
+    brand           VARCHAR(100),
+    style           VARCHAR(100),
+    category        VARCHAR(100),
+    uom             VARCHAR(50) DEFAULT 'PCS',
+    rate            DOUBLE DEFAULT 0,
+    mt_code         VARCHAR(100) DEFAULT '',
+    photo_url       LONGTEXT,
+    created_by_id   VARCHAR(100) DEFAULT '',
+    created_by_name VARCHAR(255) DEFAULT '',
+    created_date    VARCHAR(100) DEFAULT '',
+    created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
   )`);
 
   // Item Code Ledger / Audit Movement History Table
@@ -447,6 +452,12 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
   try {
     await pool.execute(`CREATE UNIQUE INDEX idx_po_number ON purchase_orders (poNumber)`);
   } catch (_) { }
+  try { await pool.execute(`ALTER TABLE purchase_orders ADD COLUMN lotNo VARCHAR(255) NULL`); } catch (_) { }
+  try { await pool.execute(`ALTER TABLE purchase_orders ADD COLUMN in_stock_total DOUBLE DEFAULT 0`); } catch (_) { }
+  try { await pool.execute(`ALTER TABLE purchase_orders ADD COLUMN virtual_allotment_total DOUBLE DEFAULT 0`); } catch (_) { }
+  try { await pool.execute(`ALTER TABLE purchase_orders ADD COLUMN balance_total DOUBLE DEFAULT 0`); } catch (_) { }
+  try { await pool.execute(`ALTER TABLE purchase_orders ADD COLUMN lot_nos VARCHAR(500) NULL`); } catch (_) { }
+  try { await pool.execute(`ALTER TABLE purchase_orders ADD COLUMN balance_sheet_json LONGTEXT NULL`); } catch (_) { }
 
   // Vendors
   await pool.execute(`CREATE TABLE IF NOT EXISTS vendors (
@@ -1292,7 +1303,7 @@ export async function initDb(maxRetries = 10, retryIntervalMs = 2000) {
   try {
     await pool.execute(
       "INSERT INTO settings (setting_key, setting_value) VALUES ('schema_init_version', ?) ON DUPLICATE KEY UPDATE setting_value = ?",
-      ['2026-12-26-rgp-dyeing-issue-v1', '2026-12-26-rgp-dyeing-issue-v1']
+      ['2026-12-28-item-codes-v1', '2026-12-28-item-codes-v1']
     );
   } catch (_) { }
 
@@ -1666,18 +1677,28 @@ export const approveInwardCapture = async (id, approvedBy = 'Admin', note = '') 
 
   await pool.execute(
     `UPDATE weight_capture 
-     SET approvalStatus = 'Approved', approvedBy = ?, approvedAt = NOW(), remarks = CONCAT(COALESCE(remarks, ''), ' [Approved: ', ?, ']')
+     SET approvalStatus = 'Approved',
+         status = CASE WHEN status = 'Pending Store' THEN COALESCE(NULLIF(entryMode, ''), 'Manually') ELSE status END,
+         approvedBy = ?,
+         approvedAt = NOW(),
+         remarks = CONCAT(COALESCE(remarks, ''), ' [Approved: ', ?, ']')
      WHERE id = ?`,
     [approvedBy, note || 'Approved by Manager', id]
   );
 
   // Now finalize and add into inventory/stock and rack location
   try {
-    await addOrUpdateMaterialFromCapture({
+    const realMatId = await addOrUpdateMaterialFromCapture({
       ...capture,
       pieces: Number(capture.pieces) || 0,
       packets: Number(capture.packets) || 1
     });
+    if (realMatId && realMatId !== capture.materialCode) {
+      await pool.execute(
+        'UPDATE weight_capture SET materialCode = ?, itemCode = COALESCE(NULLIF(itemCode, ""), ?) WHERE id = ?',
+        [realMatId, capture.materialCode || capture.itemCode || '', id]
+      );
+    }
   } catch (syncErr) {
     console.error('[DB] Material stock sync error on approve:', syncErr.message);
   }
@@ -1930,7 +1951,7 @@ export const clearAllWarehouseLocations = async () => {
 export const getAllMaterialCaptures = async (summaryOnly = false) => {
   if (summaryOnly) {
     const [rows] = await pool.execute(
-      'SELECT id, materialCode, materialName, brand, rate, unit, category, supplier, lotNo, poNumber, invoiceNo, storeLocation, storeIncharge, grossWeightKg, tareWeightKg, netWeightKg, pieces, packets, barcodeId, status, approvalStatus, capturedAt, remarks, itemCode FROM weight_capture ORDER BY capturedAt DESC'
+      'SELECT id, materialCode, materialName, brand, rate, unit, category, supplier, lotNo, poNumber, invoiceNo, storeLocation, storeIncharge, grossWeightKg, tareWeightKg, netWeightKg, pieces, packets, barcodeId, status, entryMode, approvalStatus, approvedBy, capturedAt, remarks, itemCode FROM weight_capture ORDER BY capturedAt DESC'
     );
     return rows;
   }
@@ -2903,14 +2924,23 @@ export const createPO = async (po) => {
 
   const supName = (po.supervisorName || po.supervisor || po.Supervisor || po.supervisor_name || '').trim();
   const cleanLotNo = String(po.lotNo || '').trim();
+  const inStockTotal = Number(po.in_stock_total ?? po.inStockTotal) || 0;
+  const virtualAllotTotal = Number(po.virtual_allotment_total ?? po.virtualAllotmentTotal) || 0;
+  const balanceTotal = Number(po.balance_total ?? po.balanceTotal) || 0;
+  const lotNosStr = String(po.lot_nos ?? po.lotNos ?? cleanLotNo ?? '').trim();
+  const rawBalanceJson = po.balance_sheet_json ?? po.balanceSheetSnapshot ?? po.balanceSheetJson ?? null;
+  const balanceSheetJsonStr = rawBalanceJson
+    ? (typeof rawBalanceJson === 'string' ? rawBalanceJson : JSON.stringify(rawBalanceJson))
+    : null;
 
   try {
     await pool.execute(
       `INSERT INTO purchase_orders
         (id,poNumber,vendorName,designName,designCategory,lotNo,
          items,subtotal,taxRate,tax,total,date,deliveryDate,status,
-         requisitionRaisedBy,preparedBy,approvedBy,remarks,supervisorName)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         requisitionRaisedBy,preparedBy,approvedBy,remarks,supervisorName,
+         in_stock_total,virtual_allotment_total,balance_total,lot_nos,balance_sheet_json)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
        ON DUPLICATE KEY UPDATE
          vendorName = VALUES(vendorName),
          designName = VALUES(designName),
@@ -2928,13 +2958,19 @@ export const createPO = async (po) => {
          preparedBy = VALUES(preparedBy),
          approvedBy = VALUES(approvedBy),
          remarks = VALUES(remarks),
-         supervisorName = VALUES(supervisorName)`,
+         supervisorName = VALUES(supervisorName),
+         in_stock_total = VALUES(in_stock_total),
+         virtual_allotment_total = VALUES(virtual_allotment_total),
+         balance_total = VALUES(balance_total),
+         lot_nos = VALUES(lot_nos),
+         balance_sheet_json = VALUES(balance_sheet_json)`,
       [finalId, cleanPo, po.vendorName || '',
         po.designName || '', po.designCategory || '', cleanLotNo, itemsJson,
         po.subtotal || 0, po.taxRate || 18, po.tax || 0, po.total || 0,
         po.date || '', po.deliveryDate || '', po.status || 'Draft',
         po.requisitionRaisedBy || '', po.preparedBy || '', po.approvedBy || '',
-        po.remarks || '', supName]
+        po.remarks || '', supName,
+        inStockTotal, virtualAllotTotal, balanceTotal, lotNosStr, balanceSheetJsonStr]
     );
   } catch (repErr) {
     try {
@@ -6251,25 +6287,61 @@ export const getSearchSuggestionsSql = async (q, max = 8) => {
   return (rows || []).map(r => r.name);
 };
 
+let itemCodesExtraColsEnsured = false;
+const ensureItemCodesExtraCols = async () => {
+  if (itemCodesExtraColsEnsured) return;
+  try { await pool.execute(`ALTER TABLE item_codes ADD COLUMN mt_code VARCHAR(100) DEFAULT ''`); } catch (_) { }
+  try { await pool.execute(`ALTER TABLE item_codes ADD COLUMN photo_url LONGTEXT`); } catch (_) { }
+  try { await pool.execute(`ALTER TABLE item_codes ADD COLUMN created_by_id VARCHAR(100) DEFAULT ''`); } catch (_) { }
+  try { await pool.execute(`ALTER TABLE item_codes ADD COLUMN created_by_name VARCHAR(255) DEFAULT ''`); } catch (_) { }
+  try { await pool.execute(`ALTER TABLE item_codes ADD COLUMN created_date VARCHAR(100) DEFAULT ''`); } catch (_) { }
+  itemCodesExtraColsEnsured = true;
+};
+
 export const getItemCodesSql = async () => {
+  await ensureItemCodesExtraCols();
   const [rows] = await pool.execute('SELECT * FROM item_codes ORDER BY id DESC');
   // Auto-heal: If any rows have temporary _TMP_ codes, resequence them immediately
   const hasTemp = (rows || []).some(r => String(r.item_code || '').startsWith('_TMP_') || String(r.item_code || '').startsWith('__TEMP_'));
+  let finalRows = rows || [];
   if (hasTemp) {
     try {
       const res = await resequenceItemCodesSql();
-      return res.itemCodes;
+      finalRows = res.itemCodes || finalRows;
     } catch (e) {
       console.warn('[DB] Auto-resequence notice:', e.message);
     }
   }
-  return rows || [];
+  // Enrich item_codes with photo_url and stock from materials table (by mt_code or itemCode)
+  try {
+    const [matRows] = await pool.execute('SELECT id, itemCode, stock, imageUrl FROM materials');
+    const byId = new Map();
+    const byCode = new Map();
+    (matRows || []).forEach(m => {
+      if (m.id) byId.set(String(m.id).trim().toUpperCase(), m);
+      if (m.itemCode) byCode.set(String(m.itemCode).trim().toUpperCase(), m);
+    });
+    finalRows = finalRows.map(ic => {
+      const codeKey = String(ic.item_code || '').trim().toUpperCase();
+      const mtKey = String(ic.mt_code || '').trim().toUpperCase();
+      const mat = (mtKey && byId.get(mtKey)) || (codeKey && byCode.get(codeKey)) || null;
+      if (!mat) return ic;
+      return {
+        ...ic,
+        photo_url: String(ic.photo_url || '').trim() || String(mat.imageUrl || '').trim(),
+        material_stock: Number(mat.stock) || 0
+      };
+    });
+  } catch (_) { }
+  return finalRows;
 };
 
-export const addItemCodeSql = async ({ item_code, item_name, brand, style, category, uom = 'PCS', rate = 0, mt_code = '' }) => {
+export const addItemCodeSql = async ({ item_code, item_name, brand, style, category, uom = 'PCS', rate = 0, mt_code = '', photo_url = '', created_by_id = '', created_by_name = '', created_date = '' }) => {
+  await ensureItemCodesExtraCols();
+  const finalCreatedDate = String(created_date || '').trim() || new Date().toISOString().split('T')[0];
   const [res] = await pool.execute(
-    `INSERT INTO item_codes (item_code, item_name, brand, style, category, uom, rate, mt_code)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO item_codes (item_code, item_name, brand, style, category, uom, rate, mt_code, photo_url, created_by_id, created_by_name, created_date)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON DUPLICATE KEY UPDATE
        item_name = VALUES(item_name),
        brand = VALUES(brand),
@@ -6277,7 +6349,11 @@ export const addItemCodeSql = async ({ item_code, item_name, brand, style, categ
        category = VALUES(category),
        uom = VALUES(uom),
        rate = VALUES(rate),
-       mt_code = VALUES(mt_code)`,
+       mt_code = VALUES(mt_code),
+       photo_url = COALESCE(NULLIF(VALUES(photo_url), ''), photo_url),
+       created_by_id = COALESCE(NULLIF(VALUES(created_by_id), ''), created_by_id),
+       created_by_name = COALESCE(NULLIF(VALUES(created_by_name), ''), created_by_name),
+       created_date = COALESCE(NULLIF(VALUES(created_date), ''), created_date)`,
     [
       String(item_code).trim(),
       String(item_name).trim(),
@@ -6286,7 +6362,11 @@ export const addItemCodeSql = async ({ item_code, item_name, brand, style, categ
       String(category || 'Trims').trim(),
       String(uom || 'PCS').trim(),
       parseFloat(rate) || 0,
-      String(mt_code || '').trim()
+      String(mt_code || '').trim(),
+      String(photo_url || ''),
+      String(created_by_id || '').trim(),
+      String(created_by_name || '').trim(),
+      finalCreatedDate
     ]
   );
   if (mt_code && item_code) {
@@ -6297,10 +6377,11 @@ export const addItemCodeSql = async ({ item_code, item_name, brand, style, categ
       await pool.execute('UPDATE materials SET itemCode = ? WHERE id = ?', [String(item_code).trim(), String(mt_code).trim()]);
     } catch (_) { }
   }
-  return { id: res.insertId || res.id, item_code, item_name, brand, style, category, uom, rate, mt_code };
+  return { id: res.insertId || res.id, item_code, item_name, brand, style, category, uom, rate, mt_code, photo_url, created_by_id, created_by_name, created_date: finalCreatedDate };
 };
 
-export const updateItemCodeSql = async (id, { item_code, item_name, brand, style, category, uom, rate, mt_code }) => {
+export const updateItemCodeSql = async (id, { item_code, item_name, brand, style, category, uom, rate, mt_code, photo_url }) => {
+  await ensureItemCodesExtraCols();
   const [existing] = await pool.execute('SELECT * FROM item_codes WHERE id = ? OR item_code = ? LIMIT 1', [String(id), String(id)]);
   if (!existing || existing.length === 0) {
     throw new Error(`Item code with ID ${id} not found`);
@@ -6317,12 +6398,13 @@ export const updateItemCodeSql = async (id, { item_code, item_name, brand, style
   const newUom = uom !== undefined ? String(uom).trim() : current.uom;
   const newRate = rate !== undefined ? (parseFloat(rate) || 0) : current.rate;
   const newMtCode = mt_code !== undefined ? String(mt_code).trim() : (current.mt_code || '');
+  const newPhotoUrl = photo_url !== undefined ? String(photo_url || '') : (current.photo_url || '');
 
   await pool.execute(
     `UPDATE item_codes 
-     SET item_code = ?, item_name = ?, brand = ?, style = ?, category = ?, uom = ?, rate = ?, mt_code = ?
+     SET item_code = ?, item_name = ?, brand = ?, style = ?, category = ?, uom = ?, rate = ?, mt_code = ?, photo_url = ?
      WHERE id = ?`,
-    [newCode, newName, newBrand, newStyle, newCategory, newUom, newRate, newMtCode, current.id]
+    [newCode, newName, newBrand, newStyle, newCategory, newUom, newRate, newMtCode, newPhotoUrl, current.id]
   );
 
   let updatedMaterials = 0;

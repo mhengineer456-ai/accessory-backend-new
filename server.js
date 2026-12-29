@@ -405,9 +405,9 @@ app.use(compression({
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
-// ── In-Memory LRU Micro-Cache (Max 40 items, O(1) eviction for 512MB Render containers) ──────────
-const MAX_CACHE_ENTRIES = 40;
-const MEMORY_RSS_GUARD_BYTES = 360 * 1024 * 1024; // Clear cache if RSS approaches 360MB
+// ── In-Memory LRU Micro-Cache (Tuned for 512MB Render containers) ──────────
+const MAX_CACHE_ENTRIES = 12;
+const MEMORY_RSS_GUARD_BYTES = 220 * 1024 * 1024; // Clear cache if RSS approaches 220MB
 const memoryCache = new Map();
 let cacheHits = 0;
 let cacheMisses = 0;
@@ -436,9 +436,9 @@ function setCached(key, data, ttlMs = 30000) {
     return;
   }
   if (memoryCache.size >= MAX_CACHE_ENTRIES) {
-    // Empty cache when full as requested
-    console.log(`[Memory Cache] Cache full (${memoryCache.size}/${MAX_CACHE_ENTRIES} entries). Emptying cache...`);
-    memoryCache.clear();
+    // Evict oldest entry (O(1) in Map) instead of clearing all or growing unbounded
+    const oldestKey = memoryCache.keys().next().value;
+    if (oldestKey !== undefined) memoryCache.delete(oldestKey);
   }
   memoryCache.set(key, {
     data,
@@ -446,8 +446,17 @@ function setCached(key, data, ttlMs = 30000) {
   });
 }
 
-// ── Periodic 30-Minute Cache Reload & Disk Maintenance ──
-const CACHE_RELOAD_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes
+// Fast 15-second RSS guard to prevent 512MB OOM crashes on Render
+setInterval(() => {
+  const rss = process.memoryUsage().rss;
+  if (rss > MEMORY_RSS_GUARD_BYTES && memoryCache.size > 0) {
+    console.warn(`[Memory Guard] RSS ${(rss / 1024 / 1024).toFixed(1)}MB > 220MB. Clearing ${memoryCache.size} cached entries.`);
+    memoryCache.clear();
+  }
+}, 15000);
+
+// ── Periodic 5-Minute Cache Reload & Disk Maintenance ──
+const CACHE_RELOAD_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 setInterval(() => {
   console.log('[Cache Monitor] 30-minute maintenance cycle triggered: emptying in-memory cache and auto-cleaning disk cache...');
   memoryCache.clear();
@@ -6454,11 +6463,11 @@ app.get('/api/item-codes', async (req, res) => {
 
 app.post('/api/item-codes', async (req, res) => {
   try {
-    const { item_code, item_name, brand, style, category, uom, rate } = req.body;
+    const { item_code, item_name, brand, style, category, uom, rate, mt_code, photo_url, created_by_id, created_by_name, created_date } = req.body;
     if (!item_code || !item_name) {
       return res.status(400).json({ success: false, error: 'item_code and item_name are required' });
     }
-    const result = await addItemCodeSql({ item_code, item_name, brand, style, category, uom, rate });
+    const result = await addItemCodeSql({ item_code, item_name, brand, style, category, uom, rate, mt_code, photo_url, created_by_id, created_by_name, created_date });
     res.json({ success: true, itemCode: result, message: 'Item Code created successfully' });
   } catch (err) {
     console.error('[API POST /api/item-codes error]:', err.message);
@@ -6468,8 +6477,8 @@ app.post('/api/item-codes', async (req, res) => {
 
 app.put('/api/item-codes/:id', async (req, res) => {
   try {
-    const { item_code, item_name, brand, style, category, uom, rate, mt_code } = req.body;
-    const updated = await updateItemCodeSql(req.params.id, { item_code, item_name, brand, style, category, uom, rate, mt_code });
+    const { item_code, item_name, brand, style, category, uom, rate, mt_code, photo_url } = req.body;
+    const updated = await updateItemCodeSql(req.params.id, { item_code, item_name, brand, style, category, uom, rate, mt_code, photo_url });
     res.json({ success: true, itemCode: updated, message: 'Item Code updated successfully' });
   } catch (err) {
     console.error('[API PUT /api/item-codes/:id error]:', err.message);
