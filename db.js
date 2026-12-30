@@ -3,22 +3,93 @@ import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
-// Auto-upload helper for any base64 image strings entering the database
+// Auto-upload helper for base64, Google Drive, or external image URLs entering the database
 export async function uploadBase64ToCloudinary(imageSource, folder = 'accessories/uploads') {
-  if (!imageSource || typeof imageSource !== 'string' || !imageSource.startsWith('data:image')) {
+  if (!imageSource || typeof imageSource !== 'string') {
     return imageSource || '';
   }
+  const trimmed = imageSource.trim();
+  if (!trimmed) return '';
+
+  // Skip if already hosted on Cloudinary
+  if (/^https?:\/\/res\.cloudinary\.com\//i.test(trimmed)) {
+    return trimmed;
+  }
+
+  // Unwrap legacy /api/image-proxy?url=... links to get the underlying Drive/image URL
+  let resolvedSource = trimmed;
+  if (trimmed.includes('/api/image-proxy?url=')) {
+    try {
+      const parsed = new URL(trimmed.startsWith('http') ? trimmed : `http://localhost${trimmed}`);
+      const innerUrl = parsed.searchParams.get('url');
+      if (innerUrl) resolvedSource = innerUrl.trim();
+    } catch (_) { }
+  }
+
   try {
     const { default: cloudinary } = await import('./config/cloudinary.js');
-    const res = await cloudinary.uploader.upload(imageSource, {
-      folder,
-      resource_type: 'image'
-    });
-    console.log(`[Cloudinary Auto-Upload] Transformed base64 image -> ${res.secure_url}`);
-    return res.secure_url || imageSource;
+
+    // 1. Base64 data URI -> upload directly
+    if (resolvedSource.startsWith('data:image')) {
+      const res = await cloudinary.uploader.upload(resolvedSource, {
+        folder,
+        resource_type: 'image'
+      });
+      console.log(`[Cloudinary Auto-Upload] Transformed base64 image -> ${res.secure_url}`);
+      return res.secure_url || trimmed;
+    }
+
+    // 2. Google Drive link -> fetch image bytes with fallbacks and upload to Cloudinary
+    const fileDMatch = resolvedSource.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+    const driveDMatch = resolvedSource.match(/\/d\/([a-zA-Z0-9_-]+)/);
+    const idParamMatch = resolvedSource.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+    const fileId = (fileDMatch && fileDMatch[1]) || (driveDMatch && driveDMatch[1]) || (idParamMatch && idParamMatch[1]) || '';
+
+    if (fileId && (resolvedSource.includes('drive.google.com') || resolvedSource.includes('googleusercontent.com'))) {
+      const candidateUrls = [
+        `https://lh3.googleusercontent.com/d/${fileId}`,
+        `https://drive.google.com/thumbnail?id=${fileId}&sz=w1200`,
+        `https://drive.google.com/uc?export=download&id=${fileId}`
+      ];
+
+      for (const dUrl of candidateUrls) {
+        try {
+          const response = await fetch(dUrl);
+          if (response.ok) {
+            const cType = response.headers.get('content-type') || '';
+            if (cType.includes('image') || cType.includes('octet-stream')) {
+              const buffer = Buffer.from(await response.arrayBuffer());
+              const mime = cType.includes('image') ? cType.split(';')[0] : 'image/jpeg';
+              const dataUri = `data:${mime};base64,${buffer.toString('base64')}`;
+              const res = await cloudinary.uploader.upload(dataUri, {
+                folder,
+                resource_type: 'image'
+              });
+              console.log(`[Cloudinary Auto-Upload] Migrated Google Drive image (${fileId}) -> ${res.secure_url}`);
+              return res.secure_url || trimmed;
+            }
+          }
+        } catch (fErr) {
+          console.warn(`[Cloudinary Auto-Upload] Drive fetch failed for ${dUrl}:`, fErr.message);
+        }
+      }
+      return trimmed;
+    }
+
+    // 3. Other external http(s) image URLs (excluding local proxy URLs)
+    if (/^https?:\/\//i.test(resolvedSource) && !resolvedSource.includes('/api/image-proxy')) {
+      const res = await cloudinary.uploader.upload(resolvedSource, {
+        folder,
+        resource_type: 'image'
+      });
+      console.log(`[Cloudinary Auto-Upload] Transformed external URL -> ${res.secure_url}`);
+      return res.secure_url || trimmed;
+    }
+
+    return trimmed;
   } catch (err) {
     console.error('[Cloudinary Auto-Upload Error]:', err.message);
-    return imageSource;
+    return trimmed;
   }
 }
 
