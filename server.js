@@ -457,8 +457,8 @@ setInterval(() => {
   }
 }, 15000);
 
-// ── Periodic 5-Minute Cache Reload & Disk Maintenance ──
-const CACHE_RELOAD_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
+// ── Periodic 30-Minute Cache Reload & Disk Maintenance ──
+const CACHE_RELOAD_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes
 setInterval(() => {
   console.log('[Cache Monitor] 30-minute maintenance cycle triggered: emptying in-memory cache and auto-cleaning disk cache...');
   memoryCache.clear();
@@ -941,6 +941,7 @@ app.post('/api/auth/resend-otp', async (req, res) => {
 // 4. User Login Route
 app.post('/api/auth/login', async (req, res) => {
   try {
+    await dbReadyPromise;
     const { email, password } = req.body;
 
     if (!email || !password) {
@@ -993,6 +994,7 @@ app.post('/api/auth/login', async (req, res) => {
 // 5. Retrieve Current User Profile Route
 app.get('/api/auth/me', authenticateToken, async (req, res) => {
   try {
+    await dbReadyPromise;
     const user = await getUserById(req.user.id);
     if (!user) {
       return res.status(404).json({ error: 'User profile not found.' });

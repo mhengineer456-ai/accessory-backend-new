@@ -2380,7 +2380,11 @@ export const getAllPOs = async (options = {}) => {
   const [[rows], capturesResult, scanRowsResult, scanAppRowsResult] = await Promise.all([
     pool.execute(poSql),
     pool.execute(
-      'SELECT poNumber, approvalStatus, SUM(pieces) as totalPieces, COUNT(*) as count FROM weight_capture WHERE poNumber IS NOT NULL AND poNumber != "" GROUP BY poNumber, approvalStatus'
+      `SELECT poNumber, approvalStatus, SUM(pieces) as totalPieces, COUNT(*) as count,
+              GROUP_CONCAT(DISTINCT NULLIF(TRIM(invoiceNo), '') SEPARATOR '||') as invoiceNos
+       FROM weight_capture
+       WHERE poNumber IS NOT NULL AND poNumber != ""
+       GROUP BY poNumber, approvalStatus`
     ).catch(() => [[]]),
     pool.execute(
       `SELECT lot_number, scan_type, person_name, scanned_at
@@ -2404,12 +2408,15 @@ export const getAllPOs = async (options = {}) => {
         const isPending = c.approvalStatus === 'Pending Approval';
         const pcs = Number(c.totalPieces) || 0;
 
+        const invList = String(c.invoiceNos || '').split('||').map(s => s.trim()).filter(Boolean);
+
         [raw, clean, 'po-' + clean].forEach(k => {
-          if (!captureMap.has(k)) captureMap.set(k, { approved: 0, rejected: 0, pending: 0 });
+          if (!captureMap.has(k)) captureMap.set(k, { approved: 0, rejected: 0, pending: 0, invoiceNos: new Set() });
           const cur = captureMap.get(k);
           if (isApproved) cur.approved += pcs;
           if (isRejected) cur.rejected += pcs;
           if (isPending) cur.pending += pcs;
+          invList.forEach(inv => cur.invoiceNos.add(inv));
         });
       }
     });
@@ -2537,6 +2544,7 @@ export const getAllPOs = async (options = {}) => {
       items,
       totalOrdered,
       totalReceived,
+      invoiceNos: Array.from(capInfo.invoiceNos || []),
       gate_scanned: gateScanned,
       gate_scanned_at: gateScannedAt,
       material_scanned: materialScanned,
