@@ -7213,26 +7213,6 @@ const HOST = '0.0.0.0';
 const server = app.listen(PORT, HOST, () => {
   console.log(`G-PDMS Production Server running on http://${HOST}:${PORT}`);
 
-  // ── Auto Keep-Alive Heartbeat (Every 5 Minutes / 300 Seconds) ─────────────
-  // Pings internal loopback /api/ping to keep event loop and process active with zero external socket overhead
-  const KEEP_ALIVE_INTERVAL_MS = 300 * 1000;
-
-  const runKeepAliveHealthCheck = async () => {
-    const timestamp = new Date().toLocaleTimeString('en-GB');
-    try {
-      const res = await fetch(`http://127.0.0.1:${PORT}/api/ping`);
-      if (res.ok) {
-        console.log(`[Keep-Alive Heartbeat] 💚 ${timestamp} - Ping OK | Uptime: ${Math.floor(process.uptime())}s`);
-      }
-    } catch (fetchErr) {
-      console.log(`[Keep-Alive Heartbeat] 💚 ${timestamp} - Ping notice: ${fetchErr.message}`);
-    }
-  };
-
-  // Initial keep-alive check after 30 seconds
-  setTimeout(runKeepAliveHealthCheck, 30000);
-  setInterval(runKeepAliveHealthCheck, KEEP_ALIVE_INTERVAL_MS);
-
   // Deferred & Sequential Background Google Sheets Sync (runs 60s after startup so login & UI requests get full DB pool)
   const runSequentialBackgroundSync = async (labelPrefix = 'Periodic 30-minute sync') => {
     try {
