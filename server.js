@@ -413,49 +413,22 @@ const memoryCache = new Map();
 let cacheHits = 0;
 let cacheMisses = 0;
 
-function getCached(key) {
-  const item = memoryCache.get(key);
-  if (!item) {
-    cacheMisses++;
-    return null;
-  }
-  if (Date.now() > item.expiresAt) {
-    memoryCache.delete(key);
-    cacheMisses++;
-    return null;
-  }
-  cacheHits++;
-  // Refresh position for LRU
-  memoryCache.delete(key);
-  memoryCache.set(key, item);
-  return item.data;
+function getCached() {
+  return null;
 }
 
-function setCached(key, data, ttlMs = 30000) {
-  const mem = process.memoryUsage();
-  if (mem.rss > MEMORY_RSS_GUARD_BYTES || mem.heapUsed > MEMORY_HEAP_GUARD_BYTES) {
-    memoryCache.clear();
-    return;
-  }
-  if (memoryCache.size >= MAX_CACHE_ENTRIES) {
-    // Evict oldest entry (O(1) in Map) instead of clearing all or growing unbounded
-    const oldestKey = memoryCache.keys().next().value;
-    if (oldestKey !== undefined) memoryCache.delete(oldestKey);
-  }
-  memoryCache.set(key, {
-    data,
-    expiresAt: Date.now() + ttlMs
-  });
+function setCached() {
+  // Caching disabled: all reads go directly to MySQL
 }
 
-// Fast 15-second RSS & Heap guard to prevent 512MB OOM / heap-limit crashes on Render
+// Fast 60-second RSS & Heap guard to prevent OOM / heap-limit spikes
 setInterval(() => {
   const mem = process.memoryUsage();
   if ((mem.rss > MEMORY_RSS_GUARD_BYTES || mem.heapUsed > MEMORY_HEAP_GUARD_BYTES) && memoryCache.size > 0) {
     console.warn(`[Memory Guard] RSS ${(mem.rss / 1024 / 1024).toFixed(1)}MB / Heap ${(mem.heapUsed / 1024 / 1024).toFixed(1)}MB. Clearing ${memoryCache.size} cached entries.`);
     memoryCache.clear();
   }
-}, 15000);
+}, 60000).unref();
 
 // ── Periodic 30-Minute Cache Reload & Disk Maintenance ──
 const CACHE_RELOAD_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes
@@ -467,7 +440,7 @@ setInterval(() => {
   } catch (err) {
     console.error('[Cache Monitor] autoCleanCache error:', err.message);
   }
-}, CACHE_RELOAD_INTERVAL_MS);
+}, CACHE_RELOAD_INTERVAL_MS).unref();
 
 function invalidateCache(prefix) {
   if (!prefix) {
@@ -506,29 +479,12 @@ async function getRedisClient() {
   return redisClientPromise;
 }
 
-async function getCachedAsync(key) {
-  const mem = getCached(key);
-  if (mem !== null) return mem;
-  const redis = await getRedisClient();
-  if (!redis) return null;
-  try {
-    const raw = await redis.get(key);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    setCached(key, parsed, 30000);
-    return parsed;
-  } catch (_) {
-    return null;
-  }
+async function getCachedAsync() {
+  return null;
 }
 
-async function setCachedAsync(key, data, ttlMs = 30000) {
-  setCached(key, data, ttlMs);
-  const redis = await getRedisClient();
-  if (!redis) return;
-  try {
-    await redis.set(key, JSON.stringify(data), { PX: ttlMs });
-  } catch (_) { }
+async function setCachedAsync() {
+  // Caching disabled: all reads go directly to MySQL
 }
 
 async function invalidateCacheAsync(prefix) {
@@ -1761,9 +1717,9 @@ async function _runSyncGoogleSheetsToDb(force = false) {
   try {
     await ensureCuttingTablesExist();
     // Stagger Google Sheets downloads sequentially to prevent connection reset / rate-limiting
-    const csvText = await getCuttingLotsCSV(force);
+    const csvText = await getCuttingLotsCSV(true);
     await new Promise(r => setTimeout(r, 400));
-    const matrixCsvText = await getCuttingMatrixBlocksCSV(force).catch(() => '');
+    const matrixCsvText = await getCuttingMatrixBlocksCSV(true).catch(() => '');
 
     if (!csvText) {
       console.warn('[Sync] No CSV text retrieved from Google Sheets.');
@@ -1855,11 +1811,13 @@ async function _runSyncGoogleSheetsToDb(force = false) {
       return { success: true, inserted: 0, updated: 0, totalProcessed: 0 };
     }
 
-    // Step 1: Fetch all existing Lot Numbers from DB in a single fast query
-    const [existingRows] = await withRetry(p => p.execute('SELECT id, LOWER(TRIM(Lot_Number)) AS lot_key FROM cutting_header WHERE Lot_Number IS NOT NULL'));
+    // Step 1: Fetch all existing Lot Numbers & change-detection fields from DB in a single fast query
+    const [existingRows] = await withRetry(p => p.execute(
+      'SELECT id, LOWER(TRIM(Lot_Number)) AS lot_key, Fabric, Garment_Type, Style, Sizes, Shades, Cutting_Qty, WIP_Status, Completed_Status FROM cutting_header WHERE Lot_Number IS NOT NULL'
+    ));
     const existingMap = new Map();
     for (const row of existingRows) {
-      if (row.lot_key) existingMap.set(row.lot_key, row.id);
+      if (row.lot_key) existingMap.set(row.lot_key, row);
     }
 
     // Step 1.5: Auto-Prune obsolete or non-cutting lots (e.g. from previous Main Sheet sync)
@@ -1882,11 +1840,31 @@ async function _runSyncGoogleSheetsToDb(force = false) {
 
     const toInsert = [];
     const toUpdate = [];
+    let skipped = 0;
 
     for (const r of uniqueRows) {
       const key = r._cleanLot.toLowerCase();
       if (existingMap.has(key) && !obsoleteLots.includes(key)) {
-        toUpdate.push({ id: existingMap.get(key), row: r });
+        const dbRow = existingMap.get(key);
+        if (!force) {
+          const blk = lotMatrixMap ? lotMatrixMap.get(key) : null;
+          const mTotal = blk?.matrix?.reduce((sum, m) => sum + (Number(m.totalPcs) || 0), 0) || 0;
+          const nextQty = mTotal > 0 ? mTotal : (parseInt(r['Cutting Qty'] || r['Cutting_Qty'] || r['Quantity'] || 0, 10) || 0);
+          const isSame =
+            String(dbRow.Fabric || '') === (r['Fabric'] || '').substring(0, 255) &&
+            String(dbRow.Garment_Type || '') === (r['Garment Type'] || r['Garment_Type'] || '').substring(0, 255) &&
+            String(dbRow.Style || '') === (r['Style'] || '').substring(0, 255) &&
+            String(dbRow.Sizes || '') === (r['Sizes'] || r['Size'] || '').substring(0, 255) &&
+            String(dbRow.Shades || '') === String(r['Shades'] || r['Shade'] || '') &&
+            Number(dbRow.Cutting_Qty || 0) === nextQty &&
+            String(dbRow.WIP_Status || '') === String(r['WIP Status'] || '') &&
+            String(dbRow.Completed_Status || '') === String(r['Completed Status'] || '');
+          if (isSame) {
+            skipped++;
+            continue;
+          }
+        }
+        toUpdate.push({ id: dbRow.id, row: r });
       } else {
         toInsert.push(r);
       }
@@ -2078,12 +2056,13 @@ async function _runSyncGoogleSheetsToDb(force = false) {
       error: null
     };
 
-    console.log(`[Incremental Sync] Complete in ${duration}ms. Inserted: ${inserted}, Updated: ${updated}, Total: ${uniqueRows.length}`);
+    console.log(`[Incremental Sync] Complete in ${duration}ms. Inserted: ${inserted}, Updated: ${updated}, Skipped: ${skipped}, Total: ${uniqueRows.length}`);
     return {
       success: true,
       message: 'Google Sheets synchronized successfully with database.',
       inserted,
       updated,
+      skipped,
       durationMs: duration,
       totalProcessed: uniqueRows.length
     };
@@ -6271,33 +6250,12 @@ app.get('/api/zip-orders/lot/:lotNo', async (req, res) => {
   try {
     const lotNo = String(req.params.lotNo || '').trim();
     const [rows] = await pool.execute(
-      'SELECT * FROM zip WHERE LOWER(TRIM(Lot_Number)) = LOWER(TRIM(?)) ORDER BY id DESC',
+      `SELECT * FROM zip
+       WHERE LOWER(TRIM(Lot_Number)) = LOWER(TRIM(?))
+         AND LOWER(COALESCE(status, '')) != 'cancelled'
+       ORDER BY id DESC`,
       [lotNo]
     );
-    // If no row in zip table, check cutting_header zip_payload
-    if (rows.length === 0) {
-      const [ch] = await pool.execute(
-        'SELECT Lot_Number, zip_payload, Date_of_Issue, Supervisor, Cutting_Qty FROM cutting_header WHERE LOWER(TRIM(Lot_Number)) = LOWER(TRIM(?))',
-        [lotNo]
-      );
-      if (ch.length > 0 && ch[0].zip_payload) {
-        try {
-          const payload = typeof ch[0].zip_payload === 'string' ? JSON.parse(ch[0].zip_payload) : ch[0].zip_payload;
-          if (payload && (payload.zipSelections || payload.poNumber)) {
-            return res.json([{
-              id: 1,
-              Lot_Number: ch[0].Lot_Number,
-              po_number: payload.poNumber || '',
-              Issue_Date: payload.issueDate || ch[0].Date_of_Issue || '',
-              Supervisor: payload.supervisor || ch[0].Supervisor || '',
-              Total_Pieces: ch[0].Cutting_Qty || 0,
-              zip_payload: ch[0].zip_payload,
-              Zip_Selections: JSON.stringify(payload.zipSelections || {})
-            }]);
-          }
-        } catch (_) { }
-      }
-    }
     res.json(rows);
   } catch (err) {
     console.error('API GET /api/zip-orders/lot/:lotNo error:', err.message);
@@ -7213,28 +7171,32 @@ const HOST = '0.0.0.0';
 const server = app.listen(PORT, HOST, () => {
   console.log(`G-PDMS Production Server running on http://${HOST}:${PORT}`);
 
-  // Deferred & Sequential Background Google Sheets Sync (runs 60s after startup so login & UI requests get full DB pool)
-  const runSequentialBackgroundSync = async (labelPrefix = 'Periodic 30-minute sync') => {
+  // Deferred & Sequential Background Google Sheets Sync (configurable interval, defaults to 2 hours to save RAM)
+  const bgSyncDisabled = String(process.env.DISABLE_BG_SHEETS_SYNC || '').toLowerCase() === 'true';
+  const sheetsSyncIntervalMs = Math.max(5 * 60 * 1000, Number(process.env.SHEETS_SYNC_INTERVAL_MS) || (2 * 60 * 60 * 1000));
+
+  const runSequentialBackgroundSync = async (labelPrefix = 'Periodic sync') => {
     try {
-      await syncGoogleSheetsToDb(true).catch(err => console.warn(`[Incremental Sync Worker] ${labelPrefix} warning:`, err.message));
-      await syncOldDoriFromGoogleSheet().catch(err => console.warn(`[Old Dori Sync Worker] ${labelPrefix} warning:`, err.message));
-      await syncOldZipFromGoogleSheet().catch(err => console.warn(`[Old Zip Sync Worker] ${labelPrefix} warning:`, err.message));
-      await syncOldRgpFromGoogleSheet().catch(err => console.warn(`[Old RGP Sync Worker] ${labelPrefix} warning:`, err.message));
+      await syncGoogleSheetsToDb(false).catch(err => console.warn(`[Incremental Sync Worker] ${labelPrefix} warning:`, err.message));
       invalidateCacheAsync('designs_');
     } catch (syncErr) {
       console.warn('[Background Sync Worker] Notice:', syncErr.message);
     }
   };
 
-  setTimeout(() => {
-    console.log('[Background Sync Worker] Starting staggered Google Sheets synchronization...');
-    runSequentialBackgroundSync('Startup sync');
-  }, 60000);
+  if (!bgSyncDisabled) {
+    setTimeout(() => {
+      console.log('[Background Sync Worker] Starting staggered Google Sheets synchronization...');
+      runSequentialBackgroundSync('Startup sync');
+    }, 60000).unref();
 
-  setInterval(() => {
-    console.log('[Background Sync Worker] Running periodic 30-minute Google Sheets sync...');
-    runSequentialBackgroundSync('Periodic 30-minute sync');
-  }, 30 * 60 * 1000);
+    setInterval(() => {
+      console.log('[Background Sync Worker] Running periodic Google Sheets sync...');
+      runSequentialBackgroundSync('Periodic sync');
+    }, sheetsSyncIntervalMs).unref();
+  } else {
+    console.log('[Background Sync Worker] Disabled via DISABLE_BG_SHEETS_SYNC=true.');
+  }
 });
 
 server.on('error', (err) => {

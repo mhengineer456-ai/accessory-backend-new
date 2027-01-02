@@ -2648,7 +2648,10 @@ const splitPoLotTokens = (val) =>
 
 const loadPoLotMaterialEntries = async () => {
   const [poRows] = await pool.execute(
-    `SELECT * FROM purchase_orders WHERE LOWER(COALESCE(status, '')) != 'cancelled' ORDER BY date DESC`
+    `SELECT id, poNumber, lotNo, lot_nos, designName, items, status, date
+     FROM purchase_orders
+     WHERE LOWER(COALESCE(status, '')) != 'cancelled'
+     ORDER BY date DESC`
   );
   let designRows = [];
   try {
@@ -5274,19 +5277,36 @@ export const getMaterialTraceability = async (query = '', itemCode = '', id = ''
   const reqCode = String(itemCode || '').trim().toLowerCase();
   const reqId = String(id || '').trim().toLowerCase();
 
-  // 1. Fetch materials safely
+  // 1. Fetch materials safely (filter in SQL when explicit code/id is provided)
   let allMaterials = [];
   try {
-    const [mRows] = await pool.execute('SELECT * FROM materials ORDER BY name ASC');
-    allMaterials = mRows;
+    if (reqCode || reqId) {
+      const c1 = reqCode || reqId;
+      const c2 = reqId || reqCode;
+      const [mRows] = await pool.execute(
+        'SELECT * FROM materials WHERE LOWER(TRIM(id)) IN (?, ?) OR LOWER(TRIM(itemCode)) IN (?, ?) ORDER BY name ASC',
+        [c1, c2, c1, c2]
+      );
+      allMaterials = mRows;
+    }
+    if (allMaterials.length === 0) {
+      const [mRows] = await pool.execute('SELECT * FROM materials ORDER BY name ASC');
+      allMaterials = mRows;
+    }
   } catch (err) {
     console.error('Error fetching materials in getMaterialTraceability:', err.message);
   }
 
-  // 2. Fetch weight_captures safely
+  // 2. Fetch weight_captures safely (exclude heavy imageUrl blobs from traceability ledger)
   let allCaptures = [];
   try {
-    const [cRows] = await pool.execute('SELECT * FROM weight_capture ORDER BY id DESC');
+    const [cRows] = await pool.execute(
+      `SELECT id, materialCode, itemCode, materialName, brand, rate, unit, category, supplier,
+              lotNo, poNumber, invoiceNo, storeLocation, storeIncharge,
+              grossWeightKg, tareWeightKg, netWeightKg, weightPerPieceG, sampleQty, sampleWeightKg,
+              pieces, packets, barcodeId, status, approvalStatus, entryMode, remarks, capturedAt
+       FROM weight_capture ORDER BY id DESC`
+    );
     allCaptures = cRows;
   } catch (_) { }
 
